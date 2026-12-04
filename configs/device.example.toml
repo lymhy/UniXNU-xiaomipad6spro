@@ -1,0 +1,105 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Copy this file to `configs/device.local.toml` (gitignored) or run:
+#   ./sheng-build config init --random-identity --ram-gb 12
+#   ./sheng-build config init --serial-number S6P0000001 --unique-chip-id 0x1122334455667788 --wifi-mac auto
+
+[identity]
+# Device serial number written to ADT `/serial-number` (8..20 ASCII [A-Z0-9-]).
+# NEVER reuse someone else's real Apple/Xiaomi serial; generate a unique one per tablet.
+serial_number = "S6P0000001"
+
+# 64-bit hexadecimal ECID written to ADT `/chosen/unique-chip-id` (1..0xffffffffffffffff).
+unique_chip_id = "0x1122334455667788"
+
+# Main Logic Board serial written to ADT `/mlb-serial-number` (12..24 ASCII [A-Z0-9-], empty = omit).
+mlb_serial = "S6P00000000000001"
+
+# Platform / system UUID written to ADT `/chosen/system-uuid` (RFC-4122 UUID string, empty = omit).
+platform_uuid = "00000000-0000-4000-8000-000000000000"
+
+# ADT `/chosen/mac-address-wifi0`:
+#   "auto" = automatically derived via FNV-1a from `unique_chip_id` to match `ShengEthernet.cpp` (`en0`)
+#            exact address, eliminating the 5.0-second per-query `libMobileGestalt` stall.
+#   Or pass an explicit 12-hex / colon-separated unicast MAC (e.g. "02:11:22:33:44:55").
+wifi_mac = "auto"
+
+# ADT chip & product strings (never include "iPad" or Apple internal product strings).
+chip_id = "6050"
+product_name = "Xiaomi Pad 6S Pro"
+product_description = "Xiaomi Pad 6S Pro"
+product_soc_name = "Snapdragon 8 Gen 2"
+syscfg_v2_data = "ffffffffffffffffffffffffffffffffffffffffffffffff"
+
+[hardware]
+# Supported DRAM SKUs: 8, 12 (hardware-verified), or 16 GiB.
+ram_gb = 12
+# Display panel profile (`n81a-csot` 3048x2032 120Hz LCD).
+panel = "n81a-csot"
+
+[storage]
+# Partitioning mode: "single", "dualboot", or "triboot" (macOS 27.3 + Debian Linux + HyperOS).
+mode = "triboot"
+# GPT label of the macOS UFS container partition (must NOT be "userdata" in dualboot/triboot!).
+macos_part_label = "macos"
+# Reference GPT 4K LBA span (override to match your tablet's `sgdisk -p /dev/sda` output!).
+macos_first_lba = 55523584
+macos_last_lba = 128584698
+lba_bytes = 4096
+# Persistent APFS Data store size in GiB (must fit inside partition after 1 GiB log + 18 GiB root reserve).
+data_gib = 210
+log_reserve_gib = 1
+root_reserve_gib = 18
+# ESP & Debian boot configuration
+esp_part_label = "esp"
+debian_part_label = "debian"
+debian_kernel_path = "/EFI/Debian/Image"
+debian_dtb_path = "/EFI/Debian/sm8550-xiaomi-sheng.dtb"
+debian_initrd_path = ""
+
+[bootmenu]
+# Default highlighted entry ("macos", "debian", or "hyperos").
+default = "macos"
+# Boot menu timeout in seconds (0 = boot default immediately).
+timeout = 8
+# Right-side entry tag style: "action" (unified), "type", or "hidden".
+tag_style = "action"
+# Enable open-source Nanosic WN8030 magnetic keyboard cover DXE (`ShengCoverKeyboardDxe`).
+enable_cover_keyboard = true
+# Draw centered splash logo during kernel launch and suppress noisy console overlay.
+boot_splash = true
+# Optional path to a user-provided uncompressed 24/32-bit BMP logo (kept outside Git!).
+logo_bmp = ""
+# Display titles in `/EFI/UniXNU/unixnu.toml`.
+macos_title = "macOS 27.3"
+debian_title = "Debian Linux"
+hyperos_title = "HyperOS"
+# Never enable "Initialize Data" in day-to-day ESP configs unless performing initial provisioning.
+show_install_entry = false
+
+[macos]
+os_profile = "macos-27.3-26C5035r"
+# Camera scaffolding mode: 0 = disabled (recommended daily), 1/2 = opt-in MMCX/CCI probe.
+camera_mode = 0
+# Opt-in WCN7850 AWDL TX micro-probe sysctl (`machdep.sheng_awdl_probe`): false = zero overhead.
+awdl_probe = false
+# Enable UEFI/hardware watchdog (1 = enabled, 0 = disabled).
+uefi_watchdog = 1
+# Enable SSH daemon (`com.openssh.sshd`) on macOS boot.
+enable_sshd = true
+# Optional path to your SSH public key file (staged locally, never committed).
+ssh_public_key_file = ""
+# Apply NetworkExtension feature-flag override silencing recurring `rapportd` local-network prompts.
+disable_local_network_prompt = true
+# Keep `platform-sleep` disabled on macOS to avoid idle/DarkWake reboot loops into fastboot.
+platform_sleep = false
+# Extra custom kernel boot args (total boot-arg string must remain strictly < 1000 bytes).
+extra_boot_args = []
+# Default kernel boot args to remove if desired.
+drop_boot_args = []
+
+[firmware]
+build_id = "sheng-oss"
+# Must remain 0 for clean open-source UEFI (`ShengUfsBlockIoDxe` + `ShengCoverKeyboardDxe`).
+vendor_hw = 0
+disable_boot_guard = true
+silent_dxe = true

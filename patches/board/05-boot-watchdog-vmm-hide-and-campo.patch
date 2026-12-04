@@ -1,0 +1,225 @@
+diff --git a/package/BootWatchdogPolicy.c b/package/BootWatchdogPolicy.c
+index b68d29e..38240b8 100644
+--- a/package/BootWatchdogPolicy.c
++++ b/package/BootWatchdogPolicy.c
+@@ -64,13 +64,28 @@ static const char lite_jobs[]=
+ // reads from it, and the board clock. The Metal plugin reads its own switches from kern.bootargs, so they stay on the command line.
+ char PE_builtin_boot_args[]="owner-staged-apps=1 owner-dataprotect=1 uefi-watchdog=1 disable-jobs=com.apple.cameracaptured sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0 validation_disables=0x11040"
+ #if XNU_TARGET_OS_OSX
+-    " timebase-user=1 cs-lazy=1 keyboard-lone=1 armcpu-edge=1 boot-payload-release=1 thermal=1 thermal-ms=100 thermal-level=1 board-clock=7 gpu-pool=0 acm_fastsim=1"
+-    " vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd"
++    " timebase-user=1 cs-native4k-skip=1 keyboard-lone=1 armcpu-edge=1 boot-payload-release=1 thermal=1 thermal-ms=100 thermal-level=0 board-clock=7 gpu-pool=0 acm_fastsim=1"
++    " vmm-hide=*,!watchdogd,!WindowServer"
+     " gpu-owned-coherent=1"
+     " native-ufs-wb=1 piano-panic-text=1 panic-hold-ms=8000 gpu-app-view=1"
++    " smc-standin=1"
+ #endif
+     ;
+-static char policy[2048],jobs[200],enable_jobs[200];
++static char policy[3072],jobs[200],enable_jobs[200];
++#if XNU_TARGET_OS_OSX
++static const char macos_quiet_jobs[]=
++ "com.apple.PerfPowerServices,com.apple.PerfPowerServicesExtended,com.apple.perfpowermetricd,"
++ "com.apple.coreduetd,com.apple.duetexpertd,com.apple.photoanalysisd,com.apple.mediaanalysisd,"
++ "com.apple.siriinferenced,com.apple.siriknowledged,com.apple.siriactionsd,com.apple.modelcatalogd,"
++ "com.apple.passd,com.apple.locationd,com.apple.AppSSODaemon,com.apple.prngseedd";
++static const char macos_quiet_uid501_disabled[]=
++ "com.apple.ManagedClientAgent.enrollagent,com.apple.Siri.agent,com.apple.FolderActionsDispatcher,"
++ "com.apple.appleseed.seedusaged.postinstall,com.apple.ScriptMenuApp,com.apple.duetexpertd,"
++ "com.apple.photoanalysisd,com.apple.mediaanalysisd,com.apple.passd,"
++ "com.apple.siriinferenced,com.apple.siriknowledged,com.apple.siriactionsd,com.apple.spotlightknowledged.updater,"
++ "com.apple.AppSSOAgent,com.apple.CoreLocationAgent";
++static const char macos_quiet_uid501_enabled[]="com.apple.weather.menu,com.apple.campo";
++#endif
+ volatile int sheng_watchdog_policy_status=-1;
+ 
+ // setup=1 or data-reset=2 (the install entry's "show Hello" choice): remove Setup's completion flags once, so this boot shows the Hello page.
+@@ -104,13 +119,52 @@ static int append_job_state(const char **cursor,int disabled) {
+ 
+ static int append_job(const char **cursor) {return append_job_state(cursor,1);}
+ 
++// Write one launchd override plist cleanly into place and confirm root ownership, mode, and exact byte length.
++static int write_policy_file(proc_t p,uint64_t scratch,const char *path,const char *contents) {
++ int error=0,fd=-1;int32_t result=0;
++ if((error=copyout(path,scratch,strlen(path)+1)))goto done;
++ // With persistent Data the previous boot's file is there: this policy is rewritten in place on every boot (it must follow the
++ // boot arguments). Symlinks are still refused (O_NOFOLLOW) and the fstat check below insists on a root-owned regular file.
++ struct open_args op={.path=scratch,.flags=O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW,.mode=0644};
++ if((error=POLICY_CALL("launch policy open", open(p,&op,&result))))goto done;
++ fd=result;
++ // The scratch page keeps the cache-mount environment slots at +0x400, so the policy (the lite list makes it longer than 0x200 bytes) goes
++ // out in pieces through the 0x200 bytes at +0x200.
++ size_t total=strlen(contents);
++ for(size_t sent=0;sent<total;) {
++  size_t piece=total-sent<0x1f0?total-sent:0x1f0;
++  if((error=copyout(contents+sent,scratch+0x200,piece)))goto done;
++  struct write_args wr={.fd=fd,.cbuf=scratch+0x200,.nbyte=piece};
++  user_ssize_t written=0;
++  if((error=POLICY_CALL("launch policy write", write(p,&wr,&written))))goto done;
++  if(written!=(user_ssize_t)piece){error=EIO;goto done;}
++  sent+=piece;
++ }
++ struct fchown_args owner={.fd=fd,.uid=0,.gid=0};
++ if((error=POLICY_CALL("launch policy chown", fchown(p,&owner,&result))))goto done;
++ struct fchmod_args mode={.fd=fd,.mode=0644};
++ if((error=POLICY_CALL("launch policy chmod", fchmod(p,&mode,&result))))goto done;
++ struct fsync_args sync={.fd=fd};
++ if((error=POLICY_CALL("launch policy fsync", fsync(p,&sync,&result))))goto done;
++ // Preserve the cache-mount environment slots at +0x400, +0x500, +0x600.
++ struct fstat64_args sa={.fd=fd,.ub=scratch+0x800};struct stat64 st={0};
++ if((error=POLICY_CALL("launch policy stat", sys_fstat64(p,&sa,&result))) || (error=copyin(sa.ub,&st,sizeof(st))))goto done;
++ if(st.st_uid!=0 || st.st_gid!=0 || !S_ISREG(st.st_mode) || (st.st_mode&0777)!=0644 || st.st_size!=(off_t)total)error=EINVAL;
++ done:
++ if(fd>=0){struct close_args cl={.fd=fd};int e=POLICY_CALL("launch policy close", sys_close(p,&cl,&result));if(!error)error=e;}
++ return error;
++}
++
+ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
+  proc_t p=process;
+- int enabled=0,error=0,fd=-1;int32_t result=0;
++ int enabled=0,error=0;int32_t result=0;
+  PE_parse_boot_argn("disable-watchdogd",&enabled,sizeof(enabled));
+  if(!PE_parse_boot_argn("disable-jobs",jobs,sizeof(jobs)))jobs[0]=0;jobs[sizeof(jobs)-1]=0;
+  if(!PE_parse_boot_argn("enable-jobs",enable_jobs,sizeof(enable_jobs)))enable_jobs[0]=0;enable_jobs[sizeof(enable_jobs)-1]=0;
+  int lite=0;PE_parse_boot_argn("lite",&lite,sizeof(lite));if(lite!=1 && lite!=2)lite=0;
++#if XNU_TARGET_OS_OSX
++ int macos_quiet=lite?0:1;PE_parse_boot_argn("macos-quiet",&macos_quiet,sizeof(macos_quiet));
++#endif
+  if(enabled!=1)enabled=0;
+  for(const char *c=enable_jobs;*c;++c)if(!((*c>='a'&&*c<='z')||(*c>='A'&&*c<='Z')||(*c>='0'&&*c<='9')||*c=='.'||*c=='-'||*c==','))return EINVAL;
+  for(const char *c=jobs;*c;++c)if(!((*c>='a'&&*c<='z')||(*c>='A'&&*c<='Z')||(*c>='0'&&*c<='9')||*c=='.'||*c=='-'||*c==','))return EINVAL;
+@@ -124,7 +178,11 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
+   return error;
+  }
+  if(setup==1)printf("sheng setup flags reset: Hello page on this boot\n");
++#if XNU_TARGET_OS_OSX
++ if(!enabled && !jobs[0] && !enable_jobs[0] && !lite && !macos_quiet)return 0;
++#else
+  if(!enabled && !jobs[0] && !enable_jobs[0] && !lite)return 0;
++#endif
+  policy[0]=0;strlcat(policy,policy_head,sizeof(policy));
+  if(enabled)strlcat(policy,policy_watchdogd,sizeof(policy));
+  if(lite)for(const char *c=lite_jobs;*c;) {if((error=append_job(&c)))return error;}
+@@ -132,44 +190,20 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
+   const char *icon_agent="com.apple.iconservices.iconservicesagent";
+   if((error=append_job(&icon_agent)))return error;
+  }
++#if XNU_TARGET_OS_OSX
++ if(macos_quiet && !lite)for(const char *c=macos_quiet_jobs;*c;) {if((error=append_job(&c)))return error;}
++#endif
+  for(const char *c=jobs;*c;) {if((error=append_job(&c)))return error;}
+  for(const char *c=enable_jobs;*c;) {if((error=append_job_state(&c,0)))return error;}
+- strlcat(policy,policy_tail,sizeof(policy));
++ if(strlcat(policy,policy_tail,sizeof(policy))>=sizeof(policy))return EINVAL;
+  const char *directory="/private/var/db/com.apple.xpc.launchd";
+  const char *path="/private/var/db/com.apple.xpc.launchd/disabled.plist";
+- if((error=copyout(directory,scratch,strlen(directory)+1)))goto done;
+- struct mkdir_args md={.path=scratch,.mode=0755};
+- error=POLICY_CALL("launch policy mkdir", mkdir(p,&md,&result));
+- if(error && error!=EEXIST)goto done;
+- if((error=copyout(path,scratch,strlen(path)+1)))goto done;
+- // With persistent Data the previous boot's file is there: this policy is rewritten in place on every boot (it must follow the
+- // boot arguments). Symlinks are still refused (O_NOFOLLOW) and the fstat check below insists on a root-owned regular file.
+- struct open_args op={.path=scratch,.flags=O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW,.mode=0644};
+- if((error=POLICY_CALL("launch policy open", open(p,&op,&result))))goto done;
+- fd=result;
+- // The scratch page keeps the cache-mount environment slots at +0x400, so the policy (the lite list makes it longer than 0x200 bytes) goes
+- // out in pieces through the 0x200 bytes at +0x200.
+- for(size_t sent=0,total=strlen(policy);sent<total;) {
+-  size_t piece=total-sent<0x1f0?total-sent:0x1f0;
+-  if((error=copyout(policy+sent,scratch+0x200,piece)))goto done;
+-  struct write_args wr={.fd=fd,.cbuf=scratch+0x200,.nbyte=piece};
+-  user_ssize_t written=0;
+-  if((error=POLICY_CALL("launch policy write", write(p,&wr,&written))))goto done;
+-  if(written!=(user_ssize_t)piece){error=EIO;goto done;}
+-  sent+=piece;
++ if(!(error=copyout(directory,scratch,strlen(directory)+1))) {
++  struct mkdir_args md={.path=scratch,.mode=0755};
++  error=POLICY_CALL("launch policy mkdir", mkdir(p,&md,&result));
++  if(error==EEXIST)error=0;
+  }
+- struct fchown_args owner={.fd=fd,.uid=0,.gid=0};
+- if((error=POLICY_CALL("launch policy chown", fchown(p,&owner,&result))))goto done;
+- struct fchmod_args mode={.fd=fd,.mode=0644};
+- if((error=POLICY_CALL("launch policy chmod", fchmod(p,&mode,&result))))goto done;
+- struct fsync_args sync={.fd=fd};
+- if((error=POLICY_CALL("launch policy fsync", fsync(p,&sync,&result))))goto done;
+- // Preserve the cache-mount environment slots at +0x400, +0x500, +0x600.
+- struct fstat64_args sa={.fd=fd,.ub=scratch+0x800};struct stat64 st={0};
+- if((error=POLICY_CALL("launch policy stat", sys_fstat64(p,&sa,&result))) || (error=copyin(sa.ub,&st,sizeof(st))))goto done;
+- if(st.st_uid!=0 || st.st_gid!=0 || !S_ISREG(st.st_mode) || (st.st_mode&0777)!=0644 || st.st_size!=(off_t)(strlen(policy)))error=EINVAL;
+- done:
+- if(fd>=0){struct close_args cl={.fd=fd};int e=POLICY_CALL("launch policy close", sys_close(p,&cl,&result));if(!error)error=e;}
++ if(!error)error=write_policy_file(p,scratch,path,policy);
+  // A real empty migration marker selects the qualified modern override loader.
+  if(!error) {
+   const char *marker="/private/var/db/com.apple.xpc.launchd/disabled.migrated";
+@@ -181,8 +215,50 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
+    else if(error==EEXIST)error=0;
+   }
+  }
++#if XNU_TARGET_OS_OSX
++ if(macos_quiet && !lite && !error) {
++  policy[0]=0;
++  strlcat(policy,policy_head,sizeof(policy));
++  for(const char *c=macos_quiet_uid501_disabled;*c && !error;)error=append_job(&c);
++  for(const char *c=macos_quiet_uid501_enabled;*c && !error;)error=append_job_state(&c,0);
++  if(!error && strlcat(policy,policy_tail,sizeof(policy))>=sizeof(policy))error=EINVAL;
++  if(!error)error=write_policy_file(p,scratch,"/private/var/db/com.apple.xpc.launchd/disabled.501.plist",policy);
++ }
++#endif
+  sheng_watchdog_policy_status=error;
+  if(lite==2 && !error)printf("sheng launch policy: disabled com.apple.iconservices.iconservicesagent\n");
+  printf("sheng bring-up watchdogd launch policy: %d (hardware watchdog not implemented)\n",error);
+  return error;
+ }
++
++#if XNU_TARGET_OS_OSX
++// Return 1 when path matches a macOS daemon/agent that spins or deadlocks on this board (override with sheng-deny-exec=0 or macos-quiet=0).
++int sheng_deny_exec_path(const char *path) {
++ static int active=-1;
++ static int logged=0;
++ int cached=__atomic_load_n(&active,__ATOMIC_RELAXED);
++ if(cached<0) {
++  int deny=1,mq=1;
++  PE_parse_boot_argn("sheng-deny-exec",&deny,sizeof(deny));
++  PE_parse_boot_argn("macos-quiet",&mq,sizeof(mq));
++  cached=(deny!=0 && mq!=0)?1:0;
++  __atomic_store_n(&active,cached,__ATOMIC_RELAXED);
++ }
++ if(!cached || !path || path[0]!='/')return 0;
++ /* Other quieted agents (duetexpertd, siriactionsd, siriknowledged, SiriInference.framework/Versions/A/Support/siriinferenced,
++  * photoanalysisd, mediaanalysisd, passd, spotlightknowledged.updater) are disabled cleanly via disabled.plist/disabled.501.plist
++  * so xpcproxy does not hit a 10s EPERM respawn loop. */
++ static const char *const denied[]={
++  "/usr/libexec/PerfPowerServices",
++ };
++ for(size_t i=0;i<sizeof(denied)/sizeof(denied[0]);++i) {
++  if(!strcmp(path,denied[i])) {
++   if(__atomic_fetch_add(&logged,1,__ATOMIC_RELAXED)<16) {
++    printf("sheng deny-exec: %s\n",path);
++   }
++   return 1;
++  }
++ }
++ return 0;
++}
++#endif
+diff --git a/scripts/check-boot-watchdog-policy.py b/scripts/check-boot-watchdog-policy.py
+index cd726d6..4a33f86 100644
+--- a/scripts/check-boot-watchdog-policy.py
++++ b/scripts/check-boot-watchdog-policy.py
+@@ -5,6 +5,13 @@ from pathlib import Path
+ root=Path(__file__).resolve().parents[1];out=root/'build/cpu-desktop/watchdog-policy';out.mkdir(parents=True,exist_ok=True)
+ s=(root/'package/BootWatchdogPolicy.c').read_text();body=s[s.index('static const char policy'):]
+ prefix=r'''
++#ifndef __APPLE__
++#define _GNU_SOURCE
++#include <stdint.h>
++#include <sys/types.h>
++typedef uintptr_t user_addr_t;
++typedef ssize_t user_ssize_t;
++#endif
+ #include <assert.h>
+ #include <stdint.h>
+ #include <stdio.h>

@@ -1,0 +1,297 @@
+diff --git a/package/ShengEthernet.cpp b/package/ShengEthernet.cpp
+index 9e2193a..11f4841 100644
+--- a/package/ShengEthernet.cpp
++++ b/package/ShengEthernet.cpp
+@@ -86,7 +86,10 @@ bool radioAddress(uint8_t m[6]) {
+ // in place of the profile's verdict (IOUserClient.cpp, native_sandbox_grant).
+ class ShengWifiUserClient : public IOUserClient {
+     OSDeclareDefaultStructors(ShengWifiUserClient)
+-    enum { kInputSize = 0x3c30, kRequestAt = 0x3c08, kDataAt = 8, kDataMax = 0x3c00 };
++    enum {
++        kInputSize = 0x3c30, kRequestAt = 0x3c08, kDataAt = 8, kDataMax = 0x3c00,
++        kLargeInputSize = 0x3c030, kLargeRequestAt = 0x3c008, kLargeDataMax = 0x3c000,
++    };
+     bool administrator = false;
+ public:
+     bool initWithTask(task_t owningTask, void *securityID, UInt32 type) override {
+@@ -104,40 +107,48 @@ public:
+     IOReturn request(IOExternalMethodArguments *args) {
+         int (*handler)(unsigned long, void *, void *, uint32_t) = gWifiKernelRequest;
+         if (!handler) return ENXIO;
+-        uint8_t *input = static_cast<uint8_t *>(IOMallocData(kInputSize));
++        const size_t inLen = args->structureInputDescriptor
++                                 ? static_cast<size_t>(args->structureInputDescriptor->getLength())
++                                 : (args->structureInput ? static_cast<size_t>(args->structureInputSize) : 0);
++        if (inLen != kInputSize && inLen != kLargeInputSize) return kIOReturnBadArgument;
++        const bool large = inLen == kLargeInputSize;
++        const size_t inputSize = large ? kLargeInputSize : kInputSize;
++        const size_t requestAt = large ? kLargeRequestAt : kRequestAt;
++        const uint32_t dataMax = large ? kLargeDataMax : kDataMax;
++        uint8_t *input = static_cast<uint8_t *>(IOMallocData(inputSize));
+         if (!input) return kIOReturnNoMemory;
+         IOReturn result = kIOReturnBadArgument;
+         bool have = false;
+         if (IOMemoryDescriptor *in = args->structureInputDescriptor) {
+             // The caller's pages are wired for the copy (readBytes of an unprepared descriptor panics).
+-            if (in->getLength() == kInputSize && in->prepare() == kIOReturnSuccess) {
+-                have = in->readBytes(0, input, kInputSize) == kInputSize;
++            if (in->getLength() == inputSize && in->prepare() == kIOReturnSuccess) {
++                have = in->readBytes(0, input, inputSize) == inputSize;
+                 in->complete();
+             }
+-        } else if (args->structureInput && args->structureInputSize == kInputSize) {
+-            memcpy(input, args->structureInput, kInputSize); have = true;
++        } else if (args->structureInput && args->structureInputSize == inputSize) {
++            memcpy(input, args->structureInput, inputSize); have = true;
+         }
+         if (have) {
+             uint32_t code, sent, length;
+-            memcpy(&code, input, 4); memcpy(&sent, input + 4, 4); memcpy(&length, input + kRequestAt + 24, 4);
++            memcpy(&code, input, 4); memcpy(&sent, input + 4, 4); memcpy(&length, input + requestAt + 24, 4);
+             const bool set = code == SHENG_SIOCSA80211;
+             // The request's own length field is not filled. A set's payload has the length sent in front of it; a get that brings
+             // an output buffer has that buffer's size (4 bytes: the value alone).
+             const uint32_t room = args->structureOutputDescriptor ? args->structureOutputDescriptorSize : args->structureOutputSize;
+             if (!length) {
+                 if (set) length = sent;
+-                else if (room > 4) length = room < kDataMax ? room : static_cast<uint32_t>(kDataMax);
+-                memcpy(input + kRequestAt + 24, &length, 4);
++                else if (room > 4) length = room < dataMax ? room : dataMax;
++                memcpy(input + requestAt + 24, &length, 4);
+             }
+-            if ((set || code == SHENG_SIOCGA80211) && length <= kDataMax && sent <= kDataMax) {
++            if ((set || code == SHENG_SIOCGA80211) && length <= dataMax && sent <= dataMax) {
+                 if (set && !administrator) result = kIOReturnNotPrivileged;
+                 else {
+                     if (sent < length) memset(input + kDataAt + sent, 0, length - sent);   // what the caller did not send is zero
+-                    result = static_cast<IOReturn>(handler(code, input + kRequestAt, input + kDataAt, length));
++                    result = static_cast<IOReturn>(handler(code, input + requestAt, input + kDataAt, length));
+                     if (!result && !set) {
+-                        uint32_t value; memcpy(&value, input + kRequestAt + 20, 4);
+-                        memcpy(&length, input + kRequestAt + 24, 4);
+-                        if (length > kDataMax) length = kDataMax;
++                        uint32_t value; memcpy(&value, input + requestAt + 20, 4);
++                        memcpy(&length, input + requestAt + 24, 4);
++                        if (length > dataMax) length = dataMax;
+                         const void *from = length ? static_cast<const void *>(input + kDataAt) : &value;
+                         const uint32_t bytes = length ? length : 4;
+                         if (IOMemoryDescriptor *out = args->structureOutputDescriptor) {
+@@ -156,12 +167,12 @@ public:
+                 }
+             }
+         }
+-        IOFreeData(input, kInputSize);
++        IOFreeData(input, inputSize);
+         return result;
+     }
+     IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *, OSObject *, void *) override {
+         switch (selector) {
+-        case 0: return request(args);
++        case 0: case 6: return request(args);
+         case 1: return answerByte(args, 1);
+         case 5: case 7: return answerByte(args, 0);
+         default: return kIOReturnUnsupported;
+@@ -247,7 +258,7 @@ public:
+     UInt32 outputPacket(mbuf_t packet, void *) override {
+         if (int (*output)(mbuf_t) = gWifiOutput) {output(packet); return kIOReturnOutputSuccess;}
+         freePacket(packet);
+-        return kIOReturnOutputDropped;
++        return kIOReturnOutputSuccess;
+     }
+     void link(bool up) {
+         if (up) setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, medium, 1000ULL * 1000 * 1000);
+@@ -278,9 +289,10 @@ bool ShengEthernet::start(IOService *provider)
+     setProperty("IOBuiltin", true);
+     setProperty("IOClassNameOverride", "IO80211Controller");
+     if (!attachInterface(reinterpret_cast<IONetworkInterface **>(&interface), false)) return false;
++    interface->setProperty("IOBuiltin", true);
+     interface->setProperty("IO80211InterfaceRole", "Infrastructure");
+     // The daemons whose profiles allow the original Wi-Fi user client and that open this one.
+-    interface->setProperty("NativeSandboxGrantProcess", "airportd,sharingd,wifivelocityd,ControlCenter,SystemUIServer,WiFiAgent,System Settings,configd,symptomsd,nesessionmanager,UserEventAgent");
++    interface->setProperty("NativeSandboxGrantProcess", "airportd,sharingd,wifivelocityd,ControlCenter,SystemUIServer,WiFiAgent,System Settings,configd,symptomsd,nesessionmanager,UserEventAgent,wifip2pd");
+     interface->registerService();
+     return true;
+ }
+diff --git a/package/WifiNet.cpp b/package/WifiNet.cpp
+index 7a5d6db..bc852c8 100644
+--- a/package/WifiNet.cpp
++++ b/package/WifiNet.cpp
+@@ -33,6 +33,7 @@ extern "C" {
+ #include <kern/thread.h>
+ #include <kern/thread_call.h>
+ #include <sys/systm.h>
++#include <sys/proc.h>
+ #include <stdarg.h>
+ #include "nw_abi.h"
+ #include "nw_control_endpoint.h"
+@@ -83,13 +84,16 @@ enum {
+   kCardCaps = 12, kState = 13, kPhyMode = 14, kOpMode = 15, kRssi = 16, kNoise = 17, kPower = 19, kAssociate = 20, kAssociateResult = 21,
+   kDisassociate = 22, kSupportedChannels = 27, kLocale = 28, kDeauth = 29, kDriverVersion = 43, kHardwareVersion = 44, kCountryCode = 51,
+   kRadioInfo = 54, kScanReqMultiple = 86, kScanCacheClear = 90, kCurrentNetwork = 103, kChannelsInfo = 207, kHwSupportedChannels = 254,
+-  kAbortScan = 382,
++  kAbortScan = 382, kProtocolCleanupComplete = 560,
+ };
+ // The scan request's type field (offset 0x34): 3 asks for the results already held; the framework reads them at once, without waiting
+ // for the scan-done event.
+ enum { kScanTypeCached = 3 };
+ // events
+-enum { kEvPowerChanged = 1, kEvSsidChanged = 2, kEvBssidChanged = 3, kEvLinkChanged = 4, kEvAssocDone = 9, kEvScanDone = 10 };
++enum {
++  kEvPowerChanged = 1, kEvSsidChanged = 2, kEvBssidChanged = 3, kEvLinkChanged = 4, kEvAssocDone = 9, kEvScanDone = 10,
++  kEvScanCacheUpdated = 15, kEvRsnHandshakeDone = 20, kEvDriverAvailable = 55,
++};
+ // results of an association, as the framework numbers them
+ enum { kAssocPending = 0, kAssocOk = 1, kAssocFailed = 2, kAssocTimeout = 9, kAssocBadKey = 21 };
+ 
+@@ -179,6 +183,13 @@ void post_event(uint32_t code, const void *payload, size_t length) {
+   const int error = sheng_kev_post(&msg);
+   if (code != kEvScanDone || error) log(6, "wifi-net: event %u bytes %u -> %d", code, static_cast<unsigned>(length), error);
+ }
++void post_driver_available() {
++#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++  uint8_t ev[248] = {};
++  ev[8] = 1;
++  post_event(kEvDriverAvailable, ev, sizeof ev);
++#endif
++}
+ // link state for the network configuration: the interface's flags and the stack's own link events
+ void post_link(bool up) {
+   gLinkUpMs = up ? continuous_ms() : 0;
+@@ -245,7 +256,12 @@ void visible_status(nw_wifi_status &st) {
+ }
+ 
+ // ---- what the module tells us ----
+-void on_scan_done() { __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE); gScanCursor = 0; post_event(kEvScanDone, nullptr, 0); }
++void on_scan_done() {
++  __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE); gScanCursor = 0; post_event(kEvScanDone, nullptr, 0);
++#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++  post_event(kEvScanCacheUpdated, nullptr, 0);
++#endif
++}
+ // A scan answered from the cache finishes after the time a short scan takes: answered at once, the daemon asks again straight away.
+ thread_call_t gCachedScan;
+ void cached_scan_done(thread_call_param_t, thread_call_param_t) { on_scan_done(); }
+@@ -268,6 +284,9 @@ void on_connect_done(int result) {
+     nw_wifi_status st; nw_wifi_status_get(&st);
+     link_event ev; memset(&ev, 0, sizeof ev); ev.rssi = st.signal_dbm; ev.noise = static_cast<uint16_t>(-95); ev.snr = st.signal_dbm > -95 ? st.signal_dbm + 95 : 0;
+     post_event(kEvLinkChanged, &ev, sizeof ev);
++#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++    if (gKeyed) post_event(kEvRsnHandshakeDone, nullptr, 0);
++#endif
+   }
+ }
+ void on_link_lost(int reason) {
+@@ -465,6 +484,8 @@ void on_rx_packet(void *context, size_t length, nw_packet_reader reader) {
+   note_frame(frame, held, false);
+   if (gRxProfile) note_order(frame, held);
+   mbuf_pkthdr_setlen(m, length); mbuf_pkthdr_setrcvif(m, gIf);
++  // Tap incoming Ethernet frames into BPF while the 14-byte Ethernet header is still at mbuf_data(m) so RouterARP/DHCP listeners see them.
++  bpf_tap_in(gIf, DLT_EN10MB, m, nullptr, 0);
+   mbuf_pkthdr_setheader(m, mbuf_data(m)); mbuf_adj(m, 14);   // the stack wants the Ethernet header apart from the payload
+   mbuf_setnextpkt(m, nullptr);
+   if (gRxTail) mbuf_setnextpkt(gRxTail, m); else gRxHead = m;
+@@ -669,11 +690,19 @@ int apple80211(bool set, apple80211req &rq) {
+     case kDisassociate: case kDeauth: log(6, "wifi-net: leave"); disconnect_user(); return 0;
+     case kScanCacheClear: case kLocale: case kCountryCode: case kPowerSave: case kAuthType: case kCipherKey: return 0;
+     case kAbortScan: return 0;   // accepted; a running scan still runs to its end (seconds) and reports it
++    case kProtocolCleanupComplete: return 0;
+     default: return EOPNOTSUPP;
+     }
+   }
+   switch (type) {
+-  case kPower: w[0] = 1; w[1] = 1; w[2] = gPower && st.state != NW_STA_OFF ? 1 : 0; return copy_out(rq, w, 24);
++  case kPower: {
++#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++    static int lastPowerPid = 0;
++    const int pid = proc_selfpid();
++    if (pid != lastPowerPid) { lastPowerPid = pid; post_driver_available(); }
++#endif
++    w[0] = 1; w[1] = 1; w[2] = gPower && st.state != NW_STA_OFF ? 1 : 0; return copy_out(rq, w, 24);
++  }
+   case kState: return answer_value(rq, static_cast<uint32_t>(gPower ? map_state(st.state) : 0));
+   case kOpMode: return answer_value(rq, 1);   // station
+   case kAuthType: w[0] = 1; w[1] = 1; w[2] = gKeyed ? 0x10 : 0; w[3] = 0; return copy_out(rq, w, 16);   // {version, lower: open system, upper: WPA2 personal, extension}
+@@ -694,7 +723,13 @@ int apple80211(bool set, apple80211req &rq) {
+   case kAssociateResult: return answer_value(rq, static_cast<uint32_t>(gAssocResult));
+   case kSupportedChannels: case kHwSupportedChannels: {
+     out.chans.version = 1; unsigned n = 0;
+-    static const uint16_t known[] = { 2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 5180, 5200, 5220, 5240, 5745, 5765, 5785, 5805, 5825 };
++    static const uint16_t known[] = {
++      2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 2467, 2472,
++      5180, 5200, 5220, 5240,
++      5260, 5280, 5300, 5320,
++      5500, 5520, 5540, 5560, 5580, 5600, 5620, 5640, 5660, 5680, 5700, 5720,
++      5745, 5765, 5785, 5805, 5825
++    };
+     for (uint16_t f : known) { fill_channel(*reinterpret_cast<channel *>(&out.chans.list[n]), f); out.chans.list[n].flags |= 0x80; n++; }
+     out.chans.count = n; return copy_out(rq, &out.chans, sizeof out.chans); }
+   case kScanResult: {
+@@ -1037,6 +1072,7 @@ extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) {
+   if (!attached) { log(3, "wifi-net: no Ethernet controller (ethernet=1) to carry the module's frames"); return; }
+   gIf = sheng_ethernet_ifnet();
+   nw_wifi_set_events(&gEvents);
++  post_driver_available();
+   { uint32_t aj = 0; PE_parse_boot_argn("wifi-aj", &aj, sizeof aj);
+     thread_t t = nullptr; if (aj && kernel_thread_start(autoJoin, nullptr, &t) == KERN_SUCCESS) thread_deallocate(t);
+     t = nullptr; if (kernel_thread_start(trafficLog, nullptr, &t) == KERN_SUCCESS) thread_deallocate(t); }
+@@ -1069,3 +1105,34 @@ extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) {
+       ifnet_capabilities_enabled(ifp));
+ #endif
+ }
++
++extern "C" void sheng_wifi_net_will_sleep(void) {
++  if (!gGrp && !gIf) return;
++  if (!gPower || gLinkSuppressed) return;
++  nw_wifi_status st{};
++  nw_wifi_status_get(&st);
++  if (st.state >= NW_STA_AUTH || gLinkUpMs != 0) {
++    log(6, "wifi-net: pm will-sleep disconnect (state %u)", st.state);
++    nw_wifi_disconnect();
++    sheng_wifi_wake();
++    post_link_down(true, 0);
++  }
++}
++
++extern "C" void sheng_wifi_net_did_wake(void) {
++  if (!gGrp && !gIf) return;
++  memset(&gAir, 0, sizeof gAir);
++  if (__atomic_exchange_n(&gScanning, 0u, __ATOMIC_ACQ_REL)) {
++    gScanCursor = 0;
++    post_event(kEvScanDone, nullptr, 0);
++  }
++  if (!gPower || gLinkSuppressed) return;
++  nw_wifi_status st{};
++  nw_wifi_status_get(&st);
++  if (st.state >= NW_STA_AUTH || gLinkUpMs != 0) {
++    log(6, "wifi-net: pm wake cleared stale link (state %u)", st.state);
++    nw_wifi_disconnect();
++    sheng_wifi_wake();
++    post_link_down(true, 0);
++  }
++}
+diff --git a/scripts/build-ath12k-wifi.py b/scripts/build-ath12k-wifi.py
+index e367f60..8caa778 100644
+--- a/scripts/build-ath12k-wifi.py
++++ b/scripts/build-ath12k-wifi.py
+@@ -1,7 +1,7 @@
+ #!/usr/bin/env python3
+ """Compile the WiFi module (Ath12kWifi) to kernel objects for the board build. Usage: build-ath12k-wifi.py <module dir> <output dir>
+ Prints one line "OBJ <path>" per object. The module fetches its pinned public sources with tools/fetch-sources.sh and lays out its generated include trees with tools/prepare.sh first."""
+-import hashlib, json, shlex, shutil, subprocess, sys
++import hashlib, json, os, shlex, shutil, subprocess, sys
+ from concurrent.futures import ThreadPoolExecutor
+ from pathlib import Path
+ sys.path.insert(0, str(Path(__file__).resolve().parent))
+@@ -24,6 +24,12 @@ flags = ['-target', TRIPLE, '-mkernel', '-Os', '-g0', '-ffreestanding', '-fno-bu
+          '-nostdinc', '-isystem', str(module / 'shim/libc'), '-isystem', resource, '-include', 'lx_pci.h',
+          '-I', str(module / 'shim/include'), '-I', str(module / 'include'), '-I', str(module / 'out/pinned'), '-I', str(module / 'src')]
+ flags += ['-I', str(module / 'out')]
++if os.environ.get('UNIXNU_XNU_TARGET') == 'macosx':
++    rodata_hdr = out / 'macos-rodata-const.h'
++    rodata_text = '#pragma clang section rodata="__DATA_CONST,__const"\n'
++    if not rodata_hdr.is_file() or rodata_hdr.read_text() != rodata_text:
++        rodata_hdr.write_text(rodata_text)
++    flags += ['-include', str(rodata_hdr)]
+ trees = {'ath12k': ['-I', str(module / 'out/ath12k-src'), '-I', str(module / 'out/ath12k-src/wifi7')],
+          'mhi': ['-I', str(module / 'out/mhi-src')], 'qmi': ['-I', str(module / 'out/os-src')]}
+ trees.update({name: ['-I', str(module / 'out' / name)] for name in ('mac80211', 'cfg80211')})

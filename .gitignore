@@ -1,0 +1,54 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Local device identity, secrets, keys, and build artifacts MUST NEVER be committed.
+configs/device.local.toml
+*.local.toml
+private/
+secrets/
+
+# Build & output directories
+out/
+build/
+work/
+dist/
+.cache/
+__pycache__/
+*.py[cod]
+*.o
+*.a
+*.so
+*.dylib
+*.elf
+
+# Firmware, OS images, Apple payloads, and binary blobs
+*.img
+*.img.sparse
+*.bin
+*.mbn
+*.fd
+*.fv
+*.efi
+*.dmg
+*.ipsw
+*.aea
+*.trustcache
+*.gpuaddon
+*.macho
+*.prelink
+*.kc
+*.zst
+*.tar.gz
+*.tgz
+*.bmp
+
+# Keys & certificates
+*.key
+*.pem
+*.p12
+*.mobileprovision
+*.pub
+id_ed25519*
+id_rsa*
+
+# OS junk
+.DS_Store
+Thumbs.db

@@ -1,0 +1,340 @@
+diff --git a/include/nw_abi.h b/include/nw_abi.h
+--- a/include/nw_abi.h
++++ b/include/nw_abi.h
+@@ -93,6 +93,9 @@
+ void nw_wifi_poll(void);                    /* worker poll, including nested firmware waits */
+ unsigned nw_wifi_wait_ms(unsigned maximum);
+ void nw_wifi_stop(void);
++int nw_wifi_awdl_probe_request(int mode);   /* 0=reset, 1=mgmt_psf, 2=data_nwifi_mc, 3=data_tofw_mc, 4=data_tofw_uc, 5=all */
++int nw_wifi_awdl_probe_state(void);         /* 0=idle, 1=running, 2=done, <0=err */
++void nw_wifi_awdl_probe_result(char *text, int size);
+ extern struct nw_wifi_stats nw_wifi_stats;
+ /* What the dispatcher runs now: kind (1 interrupt handler, 2 timer, 3 work, 4 board poll, 0 nothing), the function as an offset from
+  * lx_now_ms, the nesting depth and the millisecond it started. A board can show it when the module stops making progress. */
+diff --git a/src/nw_wifi.c b/src/nw_wifi.c
+--- a/src/nw_wifi.c
++++ b/src/nw_wifi.c
+@@ -13,6 +13,8 @@
+ #include "nw_control_endpoint.h"
+ #include "pci.h"
+ #include "dp_cmn.h"
++#include "dp_tx.h"
++#include "wifi7/dp_tx.h"
+ #include <linux/mhi.h>
+ 
+ int ath12k_wifi7_pci_init(void);
+@@ -231,7 +233,298 @@
+     lx_irq_raise(nw_board->irq_base + bit);
+   }
+ }
++
++/* Opt-in WCN7850 AWDL frame TX diagnostic probe (triggered only via machdep.sheng_awdl_probe sysctl). */
++static volatile int g_awdl_probe_req;
++static volatile int g_awdl_probe_state;
++static char g_awdl_probe_buf[2][768];
++static volatile unsigned g_awdl_probe_idx;
++
++static struct {
++  int phase;
++  int steps[4];
++  int step_count;
++  int step_idx;
++  int last_ret;
++  int mgmt_buf_id;
++  u64 deadline_ms;
++  struct ath12k_link_vif *arvif;
++  u8 mac[6];
++  u32 freq_mhz;
++  char work_buf[768];
++  int work_off;
++  u32 b_rel_src[HAL_WBM_REL_SRC_MODULE_MAX];
++  u32 b_fw[MAX_FW_TX_STATUS];
++  u32 b_tqm[MAX_TQM_RELEASE_REASON];
++  u32 b_encap[DP_ENCAP_TYPE_MAX];
++  u32 b_dropped;
++  int b_misc_fail;
++} g_awdl_probe;
++
++static void awdl_probe_publish(const char *msg, int final_state) {
++  unsigned next = (__atomic_load_n(&g_awdl_probe_idx, __ATOMIC_ACQUIRE) + 1u) & 1u;
++  snprintf(g_awdl_probe_buf[next], sizeof(g_awdl_probe_buf[next]), "%s", msg ? msg : "");
++  __atomic_store_n(&g_awdl_probe_idx, next, __ATOMIC_RELEASE);
++  __atomic_store_n(&g_awdl_probe_state, final_state, __ATOMIC_RELEASE);
++}
++
++static void awdl_probe_append(const char *fmt, ...) {
++  if (g_awdl_probe.work_off >= (int)sizeof(g_awdl_probe.work_buf) - 1) return;
++  va_list ap;
++  va_start(ap, fmt);
++  int n = vsnprintf(g_awdl_probe.work_buf + g_awdl_probe.work_off,
++                    sizeof(g_awdl_probe.work_buf) - (size_t)g_awdl_probe.work_off, fmt, ap);
++  va_end(ap);
++  if (n > 0) {
++    int rem = (int)sizeof(g_awdl_probe.work_buf) - 1 - g_awdl_probe.work_off;
++    g_awdl_probe.work_off += n > rem ? rem : n;
++  }
++}
++
++static void awdl_probe_append_arr(const char *name, const u32 *before, const u32 *after, unsigned count) {
++  int first = 1;
++  for (unsigned i = 0; i < count; i++) {
++    u32 d = after[i] - before[i];
++    if (!d) continue;
++    if (first) { awdl_probe_append(",%s=", name); first = 0; }
++    else awdl_probe_append("/");
++    awdl_probe_append("%u:%u", i, d);
++  }
++}
++
++int nw_wifi_awdl_probe_request(int mode) {
++  if (mode == 0) {
++    __atomic_store_n(&g_awdl_probe_req, 0, __ATOMIC_RELEASE);
++    __atomic_store_n(&g_awdl_probe_state, 0, __ATOMIC_RELEASE);
++    return 0;
++  }
++  if (mode < 0 || mode > 5) return -EINVAL;
++  __atomic_store_n(&g_awdl_probe_state, 1, __ATOMIC_RELEASE);
++  __atomic_store_n(&g_awdl_probe_req, mode, __ATOMIC_RELEASE);
++  return 0;
++}
++
++int nw_wifi_awdl_probe_state(void) {
++  return __atomic_load_n(&g_awdl_probe_state, __ATOMIC_ACQUIRE);
++}
++
++void nw_wifi_awdl_probe_result(char *text, int size) {
++  if (!text || size <= 0) return;
++  unsigned idx = __atomic_load_n(&g_awdl_probe_idx, __ATOMIC_ACQUIRE) & 1u;
++  const char *src = g_awdl_probe_buf[idx];
++  if (!src[0]) {
++    snprintf(text, (size_t)size, "idle");
++    return;
++  }
++  snprintf(text, (size_t)size, "%s", src);
++}
++
++static struct ath12k_link_vif *awdl_probe_find_arvif(struct ath12k *ar) {
++  struct ath12k_link_vif *v, *first = NULL;
++  list_for_each_entry(v, &ar->arvifs, list) {
++    if (!first) first = v;
++    if (v->is_up) return v;
++  }
++  return first;
++}
++
++static int awdl_probe_send_mgmt(struct ath12k *ar, struct ath12k_link_vif *arvif) {
++  static const u8 bcast[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
++  static const u8 awdl_bssid[6] = {0x00, 0x25, 0x00, 0xff, 0x94, 0x73};
++  static const u8 psf_stub[16] = {0x7f, 0x00, 0x17, 0xf2, 0x08, 0x10, 0x00, 0x00,
++                                  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
++  struct sk_buff *skb = dev_alloc_skb(128);
++  if (!skb) return -ENOMEM;
++  skb_reserve(skb, 16);
++  struct ieee80211_hdr *hdr = skb_put_zero(skb, 24);
++  hdr->frame_control = cpu_to_le16(IEEE80211_FTYPE_MGMT | IEEE80211_STYPE_ACTION);
++  memcpy(hdr->addr1, bcast, 6);
++  memcpy(hdr->addr2, g_awdl_probe.mac, 6);
++  memcpy(hdr->addr3, awdl_bssid, 6);
++  skb_put_data(skb, psf_stub, sizeof(psf_stub));
++
++  struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
++  memset(info, 0, sizeof(*info));
++  info->flags = IEEE80211_TX_CTL_NO_ACK;
++  info->band = g_awdl_probe.freq_mhz >= 5000 ? NL80211_BAND_5GHZ : NL80211_BAND_2GHZ;
++
++  struct ath12k_skb_cb *skb_cb = ATH12K_SKB_CB(skb);
++  skb_cb->ar = ar;
++  skb_cb->vif = ath12k_ahvif_to_vif(arvif->ahvif);
++  skb_cb->link_id = arvif->link_id;
++  skb_cb->flags = 0;
++
++  spin_lock_bh(&ar->txmgmt_idr_lock);
++  int buf_id = idr_alloc(&ar->txmgmt_idr, skb, 0, ATH12K_TX_MGMT_NUM_PENDING_MAX, GFP_ATOMIC);
++  spin_unlock_bh(&ar->txmgmt_idr_lock);
++  if (buf_id < 0) {
++    dev_kfree_skb_any(skb);
++    return buf_id;
++  }
++
++  dma_addr_t paddr = dma_map_single(ar->ab->dev, skb->data, skb->len, DMA_TO_DEVICE);
++  if (dma_mapping_error(ar->ab->dev, paddr)) {
++    spin_lock_bh(&ar->txmgmt_idr_lock);
++    idr_remove(&ar->txmgmt_idr, buf_id);
++    spin_unlock_bh(&ar->txmgmt_idr_lock);
++    dev_kfree_skb_any(skb);
++    return -EIO;
++  }
++  skb_cb->paddr = paddr;
++  atomic_inc(&ar->num_pending_mgmt_tx);
++  int ret = ath12k_wmi_mgmt_send(arvif, (u32)buf_id, skb);
++  if (ret) {
++    atomic_dec_if_positive(&ar->num_pending_mgmt_tx);
++    dma_unmap_single(ar->ab->dev, paddr, skb->len, DMA_TO_DEVICE);
++    spin_lock_bh(&ar->txmgmt_idr_lock);
++    idr_remove(&ar->txmgmt_idr, buf_id);
++    spin_unlock_bh(&ar->txmgmt_idr_lock);
++    dev_kfree_skb_any(skb);
++    return ret;
++  }
++  g_awdl_probe.mgmt_buf_id = buf_id;
++  return 0;
++}
++
++static int awdl_probe_send_data(struct ath12k *ar, struct ath12k_link_vif *arvif, int step) {
++  static const u8 mc_dst[6] = {0x33, 0x33, 0x00, 0x00, 0x00, 0xfb};
++  static const u8 uc_dst[6] = {0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee};
++  static const u8 awdl_bssid[6] = {0x00, 0x25, 0x00, 0xff, 0x94, 0x73};
++  static const u8 snap_awdl[8] = {0xaa, 0xaa, 0x03, 0x00, 0x17, 0xf2, 0x08, 0x00};
++  static const u8 data_stub[16] = {0x04, 0x34, 0x00, 0x00, 0x00, 0x00, 0x86, 0xdd,
++                                   0x60, 0x00, 0x00, 0x00, 0x00, 0x00, 0x11, 0xff};
++  bool is_mcast = (step != 4);
++  const u8 *da = is_mcast ? mc_dst : uc_dst;
++
++  struct sk_buff *skb = dev_alloc_skb(160);
++  if (!skb) return -ENOMEM;
++  skb_reserve(skb, 32);
++  struct ieee80211_hdr *hdr = skb_put_zero(skb, 24);
++  hdr->frame_control = cpu_to_le16(IEEE80211_FTYPE_DATA | IEEE80211_STYPE_DATA);
++  memcpy(hdr->addr1, da, 6);
++  memcpy(hdr->addr2, g_awdl_probe.mac, 6);
++  memcpy(hdr->addr3, awdl_bssid, 6);
++  skb_put_data(skb, snap_awdl, sizeof(snap_awdl));
++  skb_put_data(skb, data_stub, sizeof(data_stub));
++
++  struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
++  memset(info, 0, sizeof(*info));
++  info->flags = IEEE80211_TX_CTL_NO_ACK;
++  skb->protocol = cpu_to_be16(step == 2 ? ETH_P_IPV6 : ETH_P_PAE);
++
++  struct ath12k_skb_cb *skb_cb = ATH12K_SKB_CB(skb);
++  skb_cb->vif = ath12k_ahvif_to_vif(arvif->ahvif);
++  skb_cb->link_id = arvif->link_id;
++  skb_cb->flags = 0;
++
++  int ret = ath12k_wifi7_dp_tx(&ar->dp, arvif, skb, false, 0, is_mcast);
++  if (ret) dev_kfree_skb_any(skb);
++  return ret;
++}
++
++static void awdl_probe_snapshot(struct ath12k *ar, struct ath12k_link_vif *arvif,
++                                u32 *rel_src, u32 *fw, u32 *tqm, u32 *encap, u32 *dropped, int *misc) {
++  struct ath12k_device_dp_stats *st = &ath12k_ab_to_dp(ar->ab)->device_stats;
++  memcpy(rel_src, st->tx_wbm_rel_source, sizeof(u32) * HAL_WBM_REL_SRC_MODULE_MAX);
++  memcpy(fw, st->fw_tx_status, sizeof(u32) * MAX_FW_TX_STATUS);
++  memcpy(tqm, st->tqm_rel_reason, sizeof(u32) * MAX_TQM_RELEASE_REASON);
++  spin_lock_bh(&arvif->link_stats_lock);
++  memcpy(encap, arvif->link_stats.tx_encap_type, sizeof(u32) * DP_ENCAP_TYPE_MAX);
++  *dropped = arvif->link_stats.tx_dropped;
++  spin_unlock_bh(&arvif->link_stats_lock);
++  *misc = atomic_read(&st->tx_err.misc_fail);
++}
++
++static void awdl_probe_step(void) {
++  if (g_awdl_probe.phase == 0) {
++    int mode = __atomic_exchange_n(&g_awdl_probe_req, 0, __ATOMIC_ACQ_REL);
++    if (mode <= 0) return;
++    if (!g_hw) { awdl_probe_publish("err=no_hw", -ENODEV); return; }
++    struct ath12k *ar = ath12k_ah_to_ar(g_hw->priv, 0);
++    struct ath12k_link_vif *arvif = awdl_probe_find_arvif(ar);
++    if (!arvif) { awdl_probe_publish("err=no_arvif", -ENOENT); return; }
++    struct nw_wifi_status st; nw_wifi_status_get(&st);
++    memcpy(g_awdl_probe.mac, st.mac, 6);
++    g_awdl_probe.freq_mhz = st.freq_mhz;
++    g_awdl_probe.arvif = arvif;
++    g_awdl_probe.work_buf[0] = 0;
++    g_awdl_probe.work_off = 0;
++    g_awdl_probe.mgmt_buf_id = -1;
++    struct ieee80211_vif *vif = ath12k_ahvif_to_vif(arvif->ahvif);
++    awdl_probe_append("vdev=%u type=%u up=%u encap=%u offl=0x%x devf=0x%lx freq=%u",
++                      arvif->vdev_id, (unsigned)arvif->ahvif->vdev_type, arvif->is_up ? 1u : 0u,
++                      (unsigned)arvif->ahvif->dp_vif.tx_encap_type, (unsigned)vif->offload_flags,
++                      (unsigned long)ar->ab->dev_flags, st.freq_mhz);
++    g_awdl_probe.step_idx = 0;
++    if (mode == 5) {
++      g_awdl_probe.steps[0] = 1; g_awdl_probe.steps[1] = 2; g_awdl_probe.steps[2] = 3; g_awdl_probe.steps[3] = 4;
++      g_awdl_probe.step_count = 4;
++    } else {
++      g_awdl_probe.steps[0] = mode;
++      g_awdl_probe.step_count = 1;
++    }
++    g_awdl_probe.phase = 1;
++  }
++
++  struct ath12k *ar = g_hw ? ath12k_ah_to_ar(g_hw->priv, 0) : NULL;
++  struct ath12k_link_vif *arvif = g_awdl_probe.arvif;
++  if (!ar || !arvif) {
++    g_awdl_probe.phase = 0;
++    awdl_probe_publish("err=stopped", -ENODEV);
++    return;
++  }
++
++  if (g_awdl_probe.phase == 1) {
++    int step = g_awdl_probe.steps[g_awdl_probe.step_idx];
++    awdl_probe_snapshot(ar, arvif, g_awdl_probe.b_rel_src, g_awdl_probe.b_fw, g_awdl_probe.b_tqm,
++                        g_awdl_probe.b_encap, &g_awdl_probe.b_dropped, &g_awdl_probe.b_misc_fail);
++    g_awdl_probe.mgmt_buf_id = -1;
++    if (step == 1) g_awdl_probe.last_ret = awdl_probe_send_mgmt(ar, arvif);
++    else g_awdl_probe.last_ret = awdl_probe_send_data(ar, arvif, step);
++    g_awdl_probe.deadline_ms = lx_now_ms() + 300;
++    g_awdl_probe.phase = 2;
++    return;
++  }
++
++  if (g_awdl_probe.phase == 2) {
++    if (lx_now_ms() < g_awdl_probe.deadline_ms) return;
++    int step = g_awdl_probe.steps[g_awdl_probe.step_idx];
++    static const char *const kNames[5] = {"none", "mgmt", "nwifi_mc", "tofw_mc", "tofw_uc"};
++    const char *sname = (step >= 1 && step <= 4) ? kNames[step] : "?";
++    if (step == 1) {
++      int comp = -1;
++      if (g_awdl_probe.last_ret == 0 && g_awdl_probe.mgmt_buf_id >= 0) {
++        spin_lock_bh(&ar->txmgmt_idr_lock);
++        comp = idr_find(&ar->txmgmt_idr, g_awdl_probe.mgmt_buf_id) == NULL ? 1 : 0;
++        spin_unlock_bh(&ar->txmgmt_idr_lock);
++      }
++      awdl_probe_append(" | %s:ret=%d,comp=%d", sname, g_awdl_probe.last_ret, comp);
++    } else {
++      u32 a_rel_src[HAL_WBM_REL_SRC_MODULE_MAX], a_fw[MAX_FW_TX_STATUS], a_tqm[MAX_TQM_RELEASE_REASON], a_encap[DP_ENCAP_TYPE_MAX], a_drop = 0;
++      int a_misc = 0;
++      awdl_probe_snapshot(ar, arvif, a_rel_src, a_fw, a_tqm, a_encap, &a_drop, &a_misc);
++      awdl_probe_append(" | %s:ret=%d", sname, g_awdl_probe.last_ret);
++      awdl_probe_append_arr("src", g_awdl_probe.b_rel_src, a_rel_src, HAL_WBM_REL_SRC_MODULE_MAX);
++      awdl_probe_append_arr("fw", g_awdl_probe.b_fw, a_fw, MAX_FW_TX_STATUS);
++      awdl_probe_append_arr("tqm", g_awdl_probe.b_tqm, a_tqm, MAX_TQM_RELEASE_REASON);
++      awdl_probe_append_arr("enc", g_awdl_probe.b_encap, a_encap, DP_ENCAP_TYPE_MAX);
++      if (a_drop != g_awdl_probe.b_dropped) awdl_probe_append(",drop=%u", a_drop - g_awdl_probe.b_dropped);
++      if (a_misc != g_awdl_probe.b_misc_fail) awdl_probe_append(",misc=%d", a_misc - g_awdl_probe.b_misc_fail);
++    }
++    g_awdl_probe.step_idx++;
++    if (g_awdl_probe.step_idx < g_awdl_probe.step_count) {
++      g_awdl_probe.phase = 1;
++      return;
++    }
++    lx_log(6, "awdl-probe: %s", g_awdl_probe.work_buf);
++    awdl_probe_publish(g_awdl_probe.work_buf, 2);
++    g_awdl_probe.phase = 0;
++  }
++}
++
+ unsigned nw_wifi_wait_ms(unsigned maximum) {
++  if (__atomic_load_n(&g_awdl_probe_req, __ATOMIC_ACQUIRE) != 0 || g_awdl_probe.phase == 1) return 0;
++  if (g_awdl_probe.phase == 2 && maximum > 20) maximum = 20;
+   return nw_mainline_pending() || nw_wifi_control_pending() ? 0 : lx_next_wait_ms(maximum);
+ }
+ void nw_wifi_set_platform(const struct lx_platform *p) { lx_plat = p; }
+@@ -285,7 +578,7 @@
+ /* Returns nonzero while traffic moves (frames arrived or frames wait to be sent): the board then calls again at once instead of sleeping.
+  * lx_pump's own result is no guide, every handler is offered a look on each call. */
+ int nw_wifi_step(void) {
+-  static unsigned last_frames; nw_wifi_control_poll(); lx_pump(); nw_mainline_run(); wmi_stuck();
++  static unsigned last_frames; nw_wifi_control_poll(); lx_pump(); nw_mainline_run(); wmi_stuck(); awdl_probe_step();
+   static u64 next_signal;
+   if (g_hw && lx_now_ms() >= next_signal) {
+     next_signal = lx_now_ms() + 1000;
+@@ -301,5 +594,5 @@
+   if (mhi_started) { bus_unregister(&mhi_bus_type); mhi_started = false; }
+   if (mac_started) { lx_exit_ieee80211_exit(); mac_started = false; }
+   if (cfg_started) { lx_exit_cfg80211_exit(); cfg_started = false; }
+-  g_hw = NULL; nw_wifi_buffer_pool_configure(0);
++  g_awdl_probe.phase = 0; __atomic_store_n(&g_awdl_probe_req, 0, __ATOMIC_RELEASE); __atomic_store_n(&g_awdl_probe_state, 0, __ATOMIC_RELEASE); g_hw = NULL; nw_wifi_buffer_pool_configure(0);
+ }

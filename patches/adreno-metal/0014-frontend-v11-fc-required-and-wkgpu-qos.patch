@@ -1,0 +1,52 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -1917,9 +1917,10 @@
+ @property(nonatomic,copy) NSString *name;
+ @property(nonatomic) MTLDataType type;
+ @property(nonatomic) NSUInteger index;
+-@property(nonatomic,getter=isRequired) BOOL required;
++@property(nonatomic) BOOL required;
+ @end
+ @implementation NBFunctionConstant
++- (BOOL)isRequired {return _required;}
+ @end
+ @interface NBFunctionAttribute : NSObject
+ @property(nonatomic,copy) NSString *name;
+@@ -3027,6 +3028,12 @@
+ static bool encodeBrowserGpuPriorityWanted() {
+  return encodeBrowserGpuPriority() && access("/private/var/ngpu/debug/no-encode-priority",F_OK)!=0;
+ }
++static void adoptBrowserGpuQos() {
++ static thread_local bool tQos=false;
++ if(tQos || !encodeBrowserGpuPriorityWanted())return;
++ tQos=true;
++ (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE,0);
++}
+ // The encoding thread does the render server's frame work for CoreAnimation's render thread, so it runs at that thread's scheduling
+ // policy and priority, as the work would on the render thread itself. Created at user-interactive QoS, it is a timeshare thread whose
+ // priority decayed under its own load (47 to 37 in untagged-102cb4a069) and then waited runnable behind other P-core work: 53 of 78
+@@ -4405,6 +4412,7 @@
+ // The runtime has submitted the work. Deliver scheduling without waiting for GPU completion.
+ - (void)didSchedule {
+  if(isRenderServer())adoptRenderServerThreadPolicy();
++ else if(encodeBrowserGpuPriorityWanted())adoptBrowserGpuQos();
+  {
+   const uint64_t took=nowUs()-self.committedUs;
+   std::lock_guard<std::mutex> lock(gCommitLock);
+@@ -4427,6 +4435,7 @@
+ - (void)finish {
+  DetailCommandScope commandScope(traceNumber);
+  if(isRenderServer())adoptRenderServerThreadPolicy();
++ else if(encodeBrowserGpuPriorityWanted())adoptBrowserGpuQos();
+  traceThread(3);
+  frontStage(traceNumber,self.commitIndex,8);
+  const uint64_t flushed=flushSurfaces(_surfaces);
+@@ -6195,7 +6204,7 @@
+  if(!gDevice){NBLOG(@"native-metal: device refused: %s",nmb_last_error());return nil;}
+  installCaMetalLayerHook();
+  watchImportPressure();
+- os_log(OS_LOG_DEFAULT,"native-metal: v9 bounded-import-reclaim+xr10 active (cap=%lluMiB, proc=%{public}s)",(unsigned long long)(heldImportBudgetBytes()>>20),getprogname()?:"?");
++ os_log(OS_LOG_DEFAULT,"native-metal: v11 bounded-import-reclaim+xr10+fc active (cap=%lluMiB, proc=%{public}s)",(unsigned long long)(heldImportBudgetBytes()>>20),getprogname()?:"?");
+  logFlowCounts();
+  logClientWork();
+  logClientMemory();

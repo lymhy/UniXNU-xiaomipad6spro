@@ -1,0 +1,287 @@
+diff --git a/package/SmcStandIn.cpp b/package/SmcStandIn.cpp
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/package/SmcStandIn.cpp
+@@ -0,0 +1,176 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// AppleSMC stand-in exposing MSHP=1 and a type-1 AppleSMCClient on macOS when smc-standin=1 so Apple's
++// powerd sees HighPowerMode supported while type-0 callers (libSMC) are cleanly refused.
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <IOKit/IOLib.h>
++#include <IOKit/IORegistryEntry.h>
++#include <libkern/c++/OSNumber.h>
++#include <libkern/c++/OSSymbol.h>
++
++namespace {
++#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++#define SMC_CONST __attribute__((section("__DATA_CONST,__const")))
++#else
++#define SMC_CONST
++#endif
++
++constexpr size_t kSmcKeyAt = 0x00, kSmcDataSizeAt = 0x1c, kSmcDataTypeAt = 0x20, kSmcDataAttrAt = 0x24;
++constexpr size_t kSmcResultAt = 0x28, kSmcStatusAt = 0x29, kSmcCommandAt = 0x2a, kSmcBytesAt = 0x30;
++constexpr size_t kSmcMinBytes = kSmcBytesAt + 1, kSmcMaxBytes = 0x200;
++constexpr uint8_t kSmcCmdRead = 5, kSmcCmdKeyInfo = 9;
++constexpr uint8_t kSmcSuccess = 0x00, kSmcKeyNotFound = 0x84;
++constexpr uint32_t kSmcSelOpen = 0, kSmcSelClose = 1, kSmcSelCall = 2;
++constexpr uint32_t kSmcKeyMSHP = 0x4d534850u;   // 'MSHP'
++constexpr uint32_t kSmcTypeUi8 = 0x75693820u;   // 'ui8 '
++constexpr uint8_t kSmcAttrRead = 0x80;
++
++static const char kMshpKey[] SMC_CONST = "MSHP";
++static const char kUcClassKey[] SMC_CONST = "IOUserClientClass";
++static const char kUcClassName[] SMC_CONST = "AppleSMCClient";
++static const char kProductPath[] SMC_CONST = "IODeviceTree:/product";
++static const char kUsbcSmcPower[] SMC_CONST = "usb-c-smc-pwr";
++static const char kSmcOkLog[] SMC_CONST = "SmcStandIn: published AppleSMC MSHP=1 (type-1 AppleSMCClient)\n";
++static const char kSmcSkipLog[] SMC_CONST = "SmcStandIn: skipped AppleSMC due to usb-c-smc-pwr in ADT\n";
++
++inline uint32_t smcGetU32(const uint8_t *p) {
++    return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24;
++}
++inline void smcPutU32(uint8_t *p, uint32_t v) {
++    p[0] = uint8_t(v);
++    p[1] = uint8_t(v >> 8);
++    p[2] = uint8_t(v >> 16);
++    p[3] = uint8_t(v >> 24);
++}
++}  // namespace
++
++class AppleSMC : public IOService {
++    OSDeclareDefaultStructors(AppleSMC)
++
++public:
++    bool start(IOService *provider) override;
++    IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
++                           OSDictionary *properties,
++                           LIBKERN_RETURNS_RETAINED IOUserClient **handler) override;
++};
++
++class AppleSMCClient : public IOUserClient {
++    OSDeclareDefaultStructors(AppleSMCClient)
++
++public:
++    bool start(IOService *provider) override;
++    IOReturn clientClose() override;
++    IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++                            IOExternalMethodDispatch *dispatch, OSObject *target,
++                            void *reference) override;
++};
++
++OSDefineMetaClassAndStructors(AppleSMC, IOService)
++OSDefineMetaClassAndStructors(AppleSMCClient, IOUserClient)
++
++bool AppleSMC::start(IOService *provider)
++{
++    if (IORegistryEntry *prod = IORegistryEntry::fromPath(kProductPath)) {
++        OSObject *prop = prod->copyProperty(kUsbcSmcPower);
++        prod->release();
++        if (prop) {
++            prop->release();
++            IOLog(kSmcSkipLog);
++            return false;
++        }
++    }
++    if (!IOService::start(provider)) return false;
++    if (const OSSymbol *ucKey = OSSymbol::withCStringNoCopy(kUcClassKey)) {
++        if (const OSSymbol *ucVal = OSSymbol::withCStringNoCopy(kUcClassName)) {
++            setProperty(ucKey, const_cast<OSSymbol *>(ucVal));
++            ucVal->release();
++        }
++        ucKey->release();
++    }
++    const OSSymbol *key = OSSymbol::withCStringNoCopy(kMshpKey);
++    OSNumber *val = key ? OSNumber::withNumber(1ULL, 32) : nullptr;
++    if (val) {
++        setProperty(key, val);
++        val->release();
++    }
++    if (key) key->release();
++    registerService();
++    IOLog(kSmcOkLog);
++    return true;
++}
++
++IOReturn AppleSMC::newUserClient(task_t owningTask, void *securityID, UInt32 type,
++                                 OSDictionary *properties,
++                                 LIBKERN_RETURNS_RETAINED IOUserClient **handler)
++{
++    if (handler) *handler = nullptr;
++    if (type != 1 || !handler) return kIOReturnUnsupported;
++    AppleSMCClient *client = OSTypeAlloc(AppleSMCClient);
++    if (!client) return kIOReturnNoMemory;
++    if (!client->initWithTask(owningTask, securityID, type, properties)) {
++        client->release();
++        return kIOReturnBadArgument;
++    }
++    if (!client->attach(this)) {
++        client->release();
++        return kIOReturnError;
++    }
++    if (!client->start(this)) {
++        client->detach(this);
++        client->release();
++        return kIOReturnError;
++    }
++    *handler = client;
++    return kIOReturnSuccess;
++}
++
++bool AppleSMCClient::start(IOService *provider)
++{
++    if (!OSDynamicCast(AppleSMC, provider)) return false;
++    return IOUserClient::start(provider);
++}
++
++IOReturn AppleSMCClient::clientClose()
++{
++    if (!isInactive()) terminate();
++    return kIOReturnSuccess;
++}
++
++IOReturn AppleSMCClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++                                        IOExternalMethodDispatch *, OSObject *, void *)
++{
++    if (selector == kSmcSelOpen || selector == kSmcSelClose) return kIOReturnSuccess;
++    if (selector != kSmcSelCall) return kIOReturnUnsupported;
++    if (!args || !args->structureInput || !args->structureOutput ||
++        args->structureInputDescriptor || args->structureOutputDescriptor) {
++        return kIOReturnBadArgument;
++    }
++    const size_t inBytes = args->structureInputSize;
++    const size_t outBytes = args->structureOutputSize;
++    if (inBytes < kSmcMinBytes || inBytes > kSmcMaxBytes ||
++        outBytes < kSmcMinBytes || outBytes > kSmcMaxBytes) {
++        return kIOReturnBadArgument;
++    }
++    uint8_t buf[kSmcMaxBytes];
++    memcpy(buf, args->structureInput, inBytes);
++    for (size_t i = inBytes; i < outBytes; ++i) buf[i] = 0;
++    const uint32_t key = smcGetU32(buf + kSmcKeyAt);
++    const uint8_t cmd = buf[kSmcCommandAt];
++    for (size_t i = kSmcBytesAt; i < outBytes; ++i) buf[i] = 0;
++    buf[kSmcStatusAt] = 0;
++    if (key == kSmcKeyMSHP && (cmd == kSmcCmdKeyInfo || cmd == kSmcCmdRead)) {
++        smcPutU32(buf + kSmcDataTypeAt, kSmcTypeUi8);
++        buf[kSmcDataAttrAt] = kSmcAttrRead;
++        smcPutU32(buf + kSmcDataSizeAt, 1);
++        if (cmd == kSmcCmdRead) buf[kSmcBytesAt] = 1;
++        buf[kSmcResultAt] = kSmcSuccess;
++    } else {
++        smcPutU32(buf + kSmcDataSizeAt, 0);
++        smcPutU32(buf + kSmcDataTypeAt, 0);
++        buf[kSmcDataAttrAt] = 0;
++        buf[kSmcResultAt] = kSmcKeyNotFound;
++    }
++    memcpy(args->structureOutput, buf, outBytes);
++    args->structureOutputSize = static_cast<uint32_t>(outBytes);
++    return kIOReturnSuccess;
++}
+diff --git a/package/SoftwareAesProbe.cpp b/package/SoftwareAesProbe.cpp
+index e2e1309..4d5692c 100644
+--- a/package/SoftwareAesProbe.cpp
++++ b/package/SoftwareAesProbe.cpp
+@@ -6,10 +6,12 @@
+ #include <libkern/c++/OSMetaClass.h>
+ #include <libkern/OSKextLib.h>
+ #include <kern/thread.h>
++#include <pexpert/pexpert.h>
+ 
+ extern kmod_info_t g_kernel_kmod_info;
+ extern "C" void native_aes_static_init(void) __asm__("__GLOBAL__sub_I_NativeAES.cpp");
+ extern "C" void diagnostic_data_static_init(void) __asm__("__GLOBAL__sub_I_DiagnosticDataStandIn.cpp");
++extern "C" void smc_standin_static_init(void) __asm__("__GLOBAL__sub_I_SmcStandIn.cpp");
+ // 0 not run, 1 started (NativeAES registered itself), negative: the step that failed.
+ extern "C" volatile int sheng_software_aes_state = 0;
+ 
+@@ -24,15 +26,21 @@ static const char kAesFailLog[] AES_PROBE_CONST = "SoftwareAES: not started (%d)
+ static const char kAesOkLog[] AES_PROBE_CONST = "SoftwareAES: IOAESAccelerator registered\n";
+ static const char kDiagPostFailLog[] AES_PROBE_CONST = "DiagnosticDataStandIn: postModLoad failed\n";
+ static const char kDiagSkipLog[] AES_PROBE_CONST = "DiagnosticDataStandIn: start skipped\n";
++static const char kSmcPostFailLog[] AES_PROBE_CONST = "SmcStandIn: postModLoad failed\n";
++static const char kSmcSkipLog[] AES_PROBE_CONST = "SmcStandIn: start skipped\n";
+ 
+ static volatile uint32_t gDiagRegistered = 0;
++static volatile uint32_t gSmcRegistered = 0;
+ void registerDiagnosticStandIn(IOService *parent);
++void registerSmcStandIn(IOService *parent);
+ 
+ void fail(int step)
+ {
+     sheng_software_aes_state = -step;
+     IOLog(kAesFailLog, -step);
+-    registerDiagnosticStandIn(IOService::getResourceService());
++    IOService *parent = IOService::getResourceService();
++    registerDiagnosticStandIn(parent);
++    registerSmcStandIn(parent);
+     thread_terminate(current_thread());
+ }
+ 
+@@ -56,6 +64,28 @@ void registerDiagnosticStandIn(IOService *parent)
+     OSSafeReleaseNULL(obj);
+ }
+ 
++void registerSmcStandIn(IOService *parent)
++{
++    uint32_t smc = 0;
++    if (!parent || !PE_parse_boot_argn("smc-standin", &smc, sizeof(smc)) || smc != 1) return;
++    if (__atomic_exchange_n(&gSmcRegistered, 1u, __ATOMIC_ACQ_REL) != 0) return;
++    void *smcHandle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
++    if (!smcHandle) return;
++    smc_standin_static_init();
++    if (OSMetaClass::postModLoad(smcHandle)) {
++        IOLog(kSmcPostFailLog);
++        return;
++    }
++    OSObject *obj = OSMetaClass::allocClassWithName("AppleSMC");
++    IOService *smcService = OSDynamicCast(IOService, obj);
++    const bool attached = smcService && smcService->init() && smcService->attach(parent);
++    if (!attached || !smcService->start(parent)) {
++        if (attached) smcService->detach(parent);
++        IOLog(kSmcSkipLog);
++    }
++    OSSafeReleaseNULL(obj);
++}
++
+ void worker(void *, wait_result_t)
+ {
+     const OSReturn loaded = OSKextLoadKextWithIdentifier("com.apple.iokit.IOCryptoAcceleratorFamily");
+@@ -74,6 +104,7 @@ void worker(void *, wait_result_t)
+     sheng_software_aes_state = 1;
+     IOLog(kAesOkLog);
+     registerDiagnosticStandIn(parent);
++    registerSmcStandIn(parent);
+     thread_terminate(current_thread());
+ }
+ 
+diff --git a/scripts/build-gop-legacy-display-27.py b/scripts/build-gop-legacy-display-27.py
+index 5835219..27924ce 100644
+--- a/scripts/build-gop-legacy-display-27.py
++++ b/scripts/build-gop-legacy-display-27.py
+@@ -880,8 +880,13 @@ if MACOS:
+     run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+          '--globalize-symbol=__GLOBAL__sub_I_DiagnosticDataStandIn.cpp',
+          AES_OUT / 'DiagnosticDataStandIn.o', diag_late])
++    compile_cpp(KITS / 'SmcStandIn.cpp', AES_OUT / 'SmcStandIn.o', ('-Os',))
++    smc_late = AES_OUT / 'SmcStandIn.late.o'
++    run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
++         '--globalize-symbol=__GLOBAL__sub_I_SmcStandIn.cpp',
++         AES_OUT / 'SmcStandIn.o', smc_late])
+     input_objects += [aes_late, AES_OUT / 'aes-bindings.o', AES_OUT / 'aes-addresses.o',
+-                      AES_OUT / 'SoftwareAesProbe.o', diag_late]
++                      AES_OUT / 'SoftwareAesProbe.o', diag_late, smc_late]
+     print(f'AES: {len(aes_used)} original bindings, {aes_vt} matches the original {len(aes_slots)} diversities')
+ print(f'Board drivers: {len(board_objects)} objects')
+ archive = OUT / 'libNativeLegacyDisplay.late.a'
+@@ -905,7 +910,7 @@ sources += [Path(name) for name in json.loads((IRIS_OUT / 'c/report.json').read_
+ for directory in ('include', 'kernel', 'src', 'shim'):
+     sources += sorted((IRIS / directory).rglob('*.h')) + sorted((IRIS / directory).glob('*.cpp'))
+ sources += [KITS / name for name in ('SmmuBypass.h', 'AppsSmmuLock.h', 'UsbProbe.cpp', 'AppleARMBacklight.cpp', 'ShengBattery.cpp', 'ShengBattmgr.c')]
+-sources += [KITS / name for name in ('KeyboardCover.cpp', 'KeyboardProbe.cpp', 'KeyboardService.h', 'KeyboardTrace.h', 'QcomDevAuth.cpp', 'QcomTeeWire.h', 'PianoWn8030.h', 'TouchLid.h', 'LidClamshell.h', 'ShengSleep.cpp', 'ShengSleep.h', 'Wn8030.c', 'Wn8030.h', 'GeniI2c.c', 'GeniI2c.h', 'AppleARMBacklight.cpp', 'BacklightProbe.cpp', 'PianoAndroidBrightness.h', 'ShengBacklightCurve.h', 'PianoDiskIdentity.h', 'DiagnosticDataStandIn.cpp', 'SoftwareAesProbe.cpp')]
++sources += [KITS / name for name in ('KeyboardCover.cpp', 'KeyboardProbe.cpp', 'KeyboardService.h', 'KeyboardTrace.h', 'QcomDevAuth.cpp', 'QcomTeeWire.h', 'PianoWn8030.h', 'TouchLid.h', 'LidClamshell.h', 'ShengSleep.cpp', 'ShengSleep.h', 'Wn8030.c', 'Wn8030.h', 'GeniI2c.c', 'GeniI2c.h', 'AppleARMBacklight.cpp', 'BacklightProbe.cpp', 'PianoAndroidBrightness.h', 'ShengBacklightCurve.h', 'PianoDiskIdentity.h', 'DiagnosticDataStandIn.cpp', 'SmcStandIn.cpp', 'SoftwareAesProbe.cpp')]
+ if MACOS:
+     sources += [ROOT / 'drivers/SoftwareAES/NativeAES.cpp', ROOT / 'drivers/SoftwareAES/OriginalAESABI.h',
+                 KITS / 'SoftwareAesProbe.cpp', Path(__file__).resolve().with_name(f'software-aes-{BUILD}.json')]

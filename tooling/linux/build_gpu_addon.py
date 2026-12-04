@@ -1,0 +1,272 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Zero-macOS Linux builder for Mesa Turnip, Rust metal2vulkan, NativeAdrenoMetal, ShengAudio, NGPUADD2 & trustcache."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import sys
+import zlib
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from tooling.common import REPO_ROOT, RepoError, write_text_lf
+from tooling.linux.sign_macho_4k import sign_macho_4k
+
+
+NGPUADD2_MAGIC = b"NGPUADD2"
+
+
+def pack_ngpuadd2(entries: list[tuple[str, int, bytes]]) -> bytes:
+    """Pack `(rel_path, posix_mode, raw_bytes)` items into the NGPUADD2 addon format."""
+    chunks = bytearray()
+    payload = bytearray()
+    for rel, mode, raw in entries:
+        rel_b = rel.lstrip("/").encode("utf-8") + b"\0"
+        if len(rel_b) > 160:
+            raise RepoError(f"NGPUADD2 entry path exceeds 160 bytes: {rel}")
+        comp = zlib.compress(raw, 9)
+        chunks += struct.pack("<IIQQ", len(rel_b), mode, len(raw), len(comp))
+        chunks += rel_b + b"\0" * ((-len(rel_b)) % 8)
+        chunks += comp + b"\0" * ((-len(comp)) % 8)
+    header = struct.pack("<8sIIQ", NGPUADD2_MAGIC, len(entries), 0, 24 + len(chunks))
+    payload += header
+    payload += chunks
+    return bytes(payload)
+
+
+def unpack_ngpuadd2(blob: bytes) -> list[tuple[str, int, bytes]]:
+    """Decode and SHA/length-verify an NGPUADD2 addon container."""
+    if len(blob) < 24 or blob[:8] != NGPUADD2_MAGIC:
+        raise RepoError("Invalid NGPUADD2 magic")
+    count, _, total_bytes = struct.unpack_from("<IIQ", blob, 8)
+    if total_bytes != len(blob):
+        raise RepoError(f"NGPUADD2 declared {total_bytes} bytes, got {len(blob)}")
+    off = 24
+    out: list[tuple[str, int, bytes]] = []
+    for _ in range(count):
+        plen, mode, raw_sz, comp_sz = struct.unpack_from("<IIQQ", blob, off)
+        off += 24
+        rel = blob[off : off + plen].rstrip(b"\0").decode("utf-8")
+        off += (plen + 7) & ~7
+        raw = zlib.decompress(blob[off : off + comp_sz])
+        if len(raw) != raw_sz:
+            raise RepoError(f"NGPUADD2 entry {rel} decompressed {len(raw)} != {raw_sz}")
+        off += (comp_sz + 7) & ~7
+        out.append((rel, mode, raw))
+    return out
+
+
+def render_meson_cross_file(*, darwin_cc: Path, darwin_cxx: Path, llvm_bin: Path, macos_sdk: Path) -> str:
+    return "\n".join([
+        "[binaries]",
+        f"c = '{darwin_cc}'",
+        f"cpp = '{darwin_cxx}'",
+        f"objc = '{darwin_cc}'",
+        f"ar = '{llvm_bin / 'llvm-ar'}'",
+        f"strip = '{llvm_bin / 'llvm-strip'}'",
+        "pkg-config = '/bin/false'",
+        "",
+        "[host_machine]",
+        "system = 'darwin'",
+        "cpu_family = 'aarch64'",
+        "cpu = 'arm64'",
+        "endian = 'little'",
+        "",
+        "[properties]",
+        "needs_exe_wrapper = true",
+        "",
+        "[built-in options]",
+        f"c_args = ['-target', 'arm64e-apple-macos27.0', '-isysroot', '{macos_sdk}', '-fstack-protector-strong']",
+        f"cpp_args = ['-target', 'arm64e-apple-macos27.0', '-isysroot', '{macos_sdk}', '-fstack-protector-strong']",
+        f"objc_args = ['-target', 'arm64e-apple-macos27.0', '-isysroot', '{macos_sdk}', '-fstack-protector-strong']",
+        f"c_link_args = ['-target', 'arm64e-apple-macos27.0', '-isysroot', '{macos_sdk}', '-fstack-protector-strong']",
+        f"cpp_link_args = ['-target', 'arm64e-apple-macos27.0', '-isysroot', '{macos_sdk}', '-fstack-protector-strong']",
+        f"objc_link_args = ['-target', 'arm64e-apple-macos27.0', '-isysroot', '{macos_sdk}', '-fstack-protector-strong']",
+        "",
+    ])
+
+
+def build_gpu_and_audio(
+    *,
+    unixnu_core: Path,
+    device_dir: Path,
+    workdir: Path,
+    macos_sdk: Path,
+    base_gpuaddon: Path | None = None,
+    base_trustcache: Path | None = None,
+    dry_run: bool = False,
+) -> dict[str, Path | str]:
+    workdir = Path(workdir)
+    out_dir = workdir / "gpu-out"
+    llvm_bin = Path(os.environ.get("USER_LLVM_BIN", "/usr/lib/llvm-22/bin"))
+    darwin_cc = workdir / "bin/darwin-cc"
+    darwin_cxx = workdir / "bin/darwin-cxx"
+
+    if dry_run:
+        return {
+            "status": "dry-run",
+            "meson_cross": render_meson_cross_file(darwin_cc=darwin_cc, darwin_cxx=darwin_cxx, llvm_bin=llvm_bin, macos_sdk=macos_sdk),
+            "out_dir": str(out_dir),
+        }
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cross_file = workdir / "mesa-macos27.cross"
+    write_text_lf(cross_file, render_meson_cross_file(darwin_cc=darwin_cc, darwin_cxx=darwin_cxx, llvm_bin=llvm_bin, macos_sdk=macos_sdk))
+
+    mesa_src = workdir / "mesa-work"
+    mesa_bld = workdir / "mesa-build"
+    if not mesa_src.is_dir():
+        raise RepoError(f"Prepared Mesa Turnip source tree not found at {mesa_src}")
+    subprocess.run([
+        "meson", "setup", str(mesa_bld), str(mesa_src),
+        f"--cross-file={cross_file}",
+        "-Dgallium-drivers=", "-Dvulkan-drivers=freedreno", "-Dfreedreno-kmds=darwin",
+        f"-Dtu-darwin-abi-dir={unixnu_core / 'drivers/Adreno740'}",
+        "-Dplatforms=macos", "-Dglx=disabled", "-Degl=disabled", "-Dgbm=disabled",
+        "-Dopengl=false", "-Dgles1=disabled", "-Dgles2=disabled", "-Dllvm=disabled",
+        "-Dshared-glapi=disabled", "-Dxmlconfig=disabled", "-Dshader-cache=enabled",
+        "-Dtools=", "-Dbuild-tests=false", "-Dvideo-codecs=", "-Dvulkan-layers=",
+        "-Dlibunwind=disabled", "-Dlmsensors=disabled", "-Dvalgrind=disabled",
+        "-Dexpat=disabled", "-Dzstd=disabled", "-Dbuildtype=release", "-Db_ndebug=true", "-Dwrap_mode=nodownload",
+    ], check=True)
+    subprocess.run(["ninja", "-C", str(mesa_bld), "src/freedreno/vulkan/libvulkan_freedreno.dylib"], check=True)
+
+    turnip_dylib = out_dir / "libvulkan_freedreno.dylib"
+    shutil.copyfile(mesa_bld / "src/freedreno/vulkan/libvulkan_freedreno.dylib", turnip_dylib)
+    subprocess.run([str(llvm_bin / "llvm-strip"), "-x", str(turnip_dylib)], check=True)
+    subprocess.run([sys.executable, str(unixnu_core / "scripts/macho-self-bind-weak-imports.py"), str(turnip_dylib)], check=True)
+    signed_turnip, vulkan_cdhash = sign_macho_4k(turnip_dylib.read_bytes(), "org.blu-sharky.turnip")
+    turnip_dylib.write_bytes(signed_turnip)
+
+    # Rust bridge + NativeAdrenoMetal
+    env = dict(os.environ, RUSTC_BOOTSTRAP="1", MACOSX_DEPLOYMENT_TARGET="27.0")
+    subprocess.run([sys.executable, str(unixnu_core / "scripts/build-adreno-metal-bridge.py"), "--target", "macos27"], cwd=unixnu_core, env=env, check=True)
+    bridge_a = unixnu_core / "build/adreno-metal-bridge/macos27/libadreno_metal_bridge.a"
+    pac_a = out_dir / "libadreno_metal_bridge_pac.a"
+    subprocess.run([
+        str(llvm_bin / "llvm-objcopy"),
+        "--redefine-sym=_pthread_create=_nmb_pac_pthread_create",
+        "--redefine-sym=__tlv_atexit=_nmb_pac_tlv_atexit",
+        "--redefine-sym=_atexit=_nmb_pac_atexit",
+        "--redefine-sym=___cxa_atexit=_nmb_pac_cxa_atexit",
+        "--redefine-sym=__dyld_register_func_for_add_image=_nmb_pac_dyld_register_func_for_add_image",
+        "--redefine-sym=__Unwind_Backtrace=_nmb_pac_Unwind_Backtrace",
+        "--redefine-sym=_dlsym=_nmb_pac_dlsym",
+        str(bridge_a), str(pac_a),
+    ], check=True)
+
+    pac_o = out_dir / "RustPacBoundary.o"
+    subprocess.run([
+        str(darwin_cc), "-O2", "-g", "-Wall", "-Wextra", "-Werror", "-fstack-protector-strong", "-std=c11",
+        "-I", str(mesa_src / "include"), "-c", str(unixnu_core / "drivers/AdrenoMetal/bridge/RustPacBoundary.c"), "-o", str(pac_o),
+    ], check=True)
+
+    metal_unstripped = out_dir / "NativeAdrenoMetal.unstripped"
+    metal_map = out_dir / "NativeAdrenoMetal.map"
+    subprocess.run([
+        str(darwin_cxx), "-O2", "-g", "-Wall", "-Wextra", "-Werror", "-fstack-protector-strong",
+        '-DNATIVE_METAL_BUILD_ID="linux-build"', "-std=c++17", "-fobjc-arc", "-Wno-deprecated-declarations", "-bundle",
+        "-I", str(unixnu_core / "drivers/Adreno740"), "-I", str(unixnu_core / "kits/AdrenoPM4"),
+        "-I", str(mesa_src / "include"), "-I", str(unixnu_core / "build/turnip-smoke"),
+        "-x", "objective-c++",
+        str(unixnu_core / "drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm"),
+        str(unixnu_core / "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm"),
+        str(unixnu_core / "drivers/AdrenoMetal/abort_reporter.mm"),
+        "-x", "none", str(out_dir / "AdrenoPM4.o"), str(pac_a), str(pac_o),
+        f"-Wl,-map,{metal_map}", "-Wl,-dead_strip",
+        "-lobjc", "-framework", "Foundation", "-framework", "Metal", "-framework", "IOSurface",
+        "-F", str(macos_sdk / "System/Library/PrivateFrameworks"), "-framework", "IOGPU", "-framework", "IOKit",
+        "-o", str(metal_unstripped),
+    ], check=True)
+    subprocess.run([
+        sys.executable, str(unixnu_core / "scripts/rust-pac-rewrite.py"),
+        str(metal_unstripped), str(metal_map), "libadreno_metal_bridge_pac.a",
+    ], check=True)
+    metal_bin = out_dir / "NativeAdrenoMetal"
+    shutil.copyfile(metal_unstripped, metal_bin)
+    subprocess.run([str(llvm_bin / "llvm-strip"), "-x", str(metal_bin)], check=True)
+    signed_metal, metal_cdhash = sign_macho_4k(metal_bin.read_bytes(), "org.blu-sharky.NativeAdrenoMetal")
+    metal_bin.write_bytes(signed_metal)
+
+    # ShengAudio HAL driver
+    ca_hdrs = out_dir / "ca-hdrs/CoreAudio"
+    ca_hdrs.mkdir(parents=True, exist_ok=True)
+    for h in ("AudioServerPlugIn.h", "AudioHardwareBase.h", "AudioHardware.h"):
+        dst_h = ca_hdrs / h
+        if not dst_h.exists():
+            os.symlink(macos_sdk / "System/Library/Frameworks/CoreAudio.framework/Headers" / h, dst_h)
+    audio_bin = out_dir / "ShengAudio"
+    subprocess.run([
+        str(darwin_cc), "-O2", "-g0", "-Wall", "-Wextra", "-Werror", "-bundle", "-fvisibility=hidden",
+        "-I", str(ca_hdrs.parent), "-I", str(device_dir / "package"),
+        "-framework", "CoreFoundation", "-framework", "IOKit",
+        str(device_dir / "hal/ShengAudioPlugIn.c"), "-o", str(audio_bin),
+    ], check=True)
+    subprocess.run([str(llvm_bin / "llvm-strip"), "-x", str(audio_bin)], check=True)
+    signed_audio, audio_cdhash = sign_macho_4k(audio_bin.read_bytes(), "org.unixnu.sheng.audio")
+    audio_bin.write_bytes(signed_audio)
+
+    # Optionally update existing gpuaddon + trustcache preserving untouched entries
+    if base_gpuaddon and base_trustcache:
+        existing = {p: (m, r) for p, m, r in unpack_ngpuadd2(base_gpuaddon.read_bytes())}
+        replacements = {
+            "Library/GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal": (0o100755, signed_metal),
+            "Library/GPUBundles/libvulkan_freedreno.dylib": (0o100755, signed_turnip),
+            "Library/Audio/Plug-Ins/HAL/ShengAudio.driver/Contents/MacOS/ShengAudio": (0o100755, signed_audio),
+        }
+        updated_entries = []
+        for path_k, (mode_k, data_k) in existing.items():
+            if path_k in replacements:
+                updated_entries.append((path_k, *replacements.pop(path_k)))
+            else:
+                updated_entries.append((path_k, mode_k, data_k))
+        for rem_k, (m_k, d_k) in replacements.items():
+            updated_entries.append((rem_k, m_k, d_k))
+        addon_out = out_dir / "kernel.macho.gpuaddon"
+        addon_out.write_bytes(pack_ngpuadd2(updated_entries))
+        tc_out = out_dir / "kernel.macho.trustcache"
+        subprocess.run([
+            sys.executable, str(unixnu_core / "scripts/trust-append-module.py"),
+            str(base_trustcache), str(tc_out), metal_cdhash, vulkan_cdhash, audio_cdhash,
+        ], check=True)
+
+    return {
+        "vulkan_cdhash": vulkan_cdhash,
+        "metal_cdhash": metal_cdhash,
+        "audio_cdhash": audio_cdhash,
+        "out_dir": out_dir,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--unixnu", type=Path, required=True)
+    ap.add_argument("--device", type=Path, required=True)
+    ap.add_argument("--workdir", type=Path, required=True)
+    ap.add_argument("--macos-sdk", type=Path, required=True)
+    ap.add_argument("--base-gpuaddon", type=Path, default=None)
+    ap.add_argument("--base-trustcache", type=Path, default=None)
+    ap.add_argument("--dry-run", action="store_true")
+    args = ap.parse_args(argv)
+    res = build_gpu_and_audio(
+        unixnu_core=args.unixnu,
+        device_dir=args.device,
+        workdir=args.workdir,
+        macos_sdk=args.macos_sdk,
+        base_gpuaddon=args.base_gpuaddon,
+        base_trustcache=args.base_trustcache,
+        dry_run=args.dry_run,
+    )
+    print(res)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

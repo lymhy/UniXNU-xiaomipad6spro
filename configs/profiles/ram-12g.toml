@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# 12 GiB LPDDR5x memory tier preset (hardware-verified on Xiaomi Pad 6S Pro 12+256 / 12+512).
+[ram]
+ram_gb = 12
+tier_status = "verified"
+dram_low_bank_size = "0x80000000"
+owned_memory_size = "0x280000000"
+kern_maxvnodes = 163840
+uefi_high_ram_base = "0x8c0000000"
+uefi_high_ram_max_end = "0xc00000000"
+owned_memory_excluded_ranges = 64
+owned_memory_outside_ranges = 64
+owned_memory_outside_reserved = ["0xd0000000:0x10000"]

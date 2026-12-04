@@ -1,0 +1,145 @@
+diff --git a/hal/ShengAudioPlugIn.c b/hal/ShengAudioPlugIn.c
+index c02bfc5..b957ca6 100644
+--- a/hal/ShengAudioPlugIn.c
++++ b/hal/ShengAudioPlugIn.c
+@@ -123,7 +123,14 @@ static AudioStreamBasicDescription format(UInt32 channels) {
+ }
+ #define REPLY(type, value) do { if (inDataSize < sizeof(type)) return kAudioHardwareBadPropertySizeError; *(type *)outData = (value); *outDataSize = sizeof(type); return 0; } while (0)
+ #define REPLY_STR(text) REPLY(CFStringRef, CFSTR(text))
+-static UInt32 latencyFrames(void) {return gControl ? gControl->lead_frames : 2 * SHENG_AUDIO_PERIOD_FRAMES;}
++static UInt32 latencyFrames(void) {return 2 * SHENG_AUDIO_PERIOD_FRAMES;}
++static UInt32 safetyOffsetFrames(void) {
++#if TARGET_OS_OSX
++    return gControl ? gControl->lead_frames : 6 * SHENG_AUDIO_PERIOD_FRAMES;
++#else
++    return gControl ? gControl->lead_frames : 30 * SHENG_AUDIO_PERIOD_FRAMES;
++#endif
++}
+ 
+ // ---- IUnknown --------------------------------------------------------------------------------------------------------------------
+ static HRESULT QueryInterface(void *self, REFIID uuid, LPVOID *out);
+@@ -344,9 +351,9 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
+         case kAudioDevicePropertyDeviceCanBeDefaultDevice: REPLY(UInt32, 1);
+         case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice: REPLY(UInt32, 1);
+         case kAudioDevicePropertyLatency: REPLY(UInt32, latencyFrames());
+-        // The service takes a period lead_frames before it plays (its own queue and the DSP's); the service measures and publishes it, so
+-        // the audio server writes each frame at least that early.
+-        case kAudioDevicePropertySafetyOffset: REPLY(UInt32, latencyFrames() + 2 * SHENG_AUDIO_PERIOD_FRAMES);
++        // The service consumes frames lead_frames ahead of the play position (which already includes the DSP queue + safety margin),
++        // so the audio server writes each frame that early; Latency stays the hardware pipeline delay instead of double-counting lead_frames.
++        case kAudioDevicePropertySafetyOffset: REPLY(UInt32, safetyOffsetFrames());
+         case kAudioDevicePropertyNominalSampleRate: REPLY(Float64, kRate);
+         case kAudioDevicePropertyAvailableNominalSampleRates: REPLY(AudioValueRange, ((AudioValueRange){kRate, kRate}));
+         case kAudioDevicePropertyIsHidden: REPLY(UInt32, 0);
+diff --git a/package/AudioProbe.cpp b/package/AudioProbe.cpp
+index 43e65d4..618b234 100644
+--- a/package/AudioProbe.cpp
++++ b/package/AudioProbe.cpp
+@@ -71,10 +71,13 @@ constexpr uint32_t kIntentSize = 512, kIntentCount = 20, kRing = 16, kMessage =
+ constexpr uint32_t kPort = 0x2001;                   // our GPR port; every answer comes back to it
+ constexpr uint32_t kRate = SHENG_AUDIO_RATE, kChannels = SHENG_AUDIO_OUT_CHANNELS, kPeriodFrames = SHENG_AUDIO_PERIOD_FRAMES;
+ constexpr uint32_t kPeriodBytes = kPeriodFrames * kChannels * 2, kSlots = 8, kBufferBytes = 64 * 1024, kRingFrames = SHENG_AUDIO_RING_FRAMES;
+-// kLeadFrames: the least lead the plug-in is given (300 ms), so the audio server writes that far ahead. Its IO cycles come up to 157 ms
+-// late (i539: write-ahead -734..6738 frames with a 120 ms safety offset), and each late cycle was a gap; a run raises it when the DSP's
+-// queue needs more (syncPlayback).
+-constexpr uint32_t kInFlight = 4, kLeadFrames = 30 * kPeriodFrames, kKeepMs = 5000;
++// kLeadFrames: the least lead the plug-in is given (60 ms on macOS, 300 ms on iOS), so the audio server writes that far ahead.
++// A run raises lead_frames when the DSP's queue needs more (syncPlayback), capped at kMaxLeadFrames so A/V sync stays tight.
++#if XNU_TARGET_OS_OSX
++constexpr uint32_t kInFlight = 4, kLeadFrames = 6 * kPeriodFrames, kMaxLeadFrames = 10 * kPeriodFrames, kKeepMs = 5000;
++#else
++constexpr uint32_t kInFlight = 4, kLeadFrames = 30 * kPeriodFrames, kMaxLeadFrames = 24000, kKeepMs = 5000;
++#endif
+ // Capture periods (mono) live in the second half of the DSP buffer; the microphone graphs start in this order and stop in reverse.
+ constexpr uint32_t kCapBytes = kPeriodFrames * 2, kCapOffset = 32 * 1024, kCapSlots = 8;
+ const uint32_t kMicUp[2] = {AR_SG_MIC, AR_SG_CAPTURE}, kMicDown[2] = {AR_SG_CAPTURE, AR_SG_MIC};
+@@ -157,6 +160,7 @@ struct Audio {
+     volatile uint32_t want;            // ShengAudioOutputRunning / ShengAudioInputRunning as the plug-in asks
+     volatile uint32_t serving;         // the service accepts requests
+     bool running, statusRead, tone;
++    uint8_t statusAmp;
+     uint64_t next, done, first;        // playback periods: next to send, returned so far, the first of this run (all absolute)
+     uint64_t stopAsked;                // ms when the plug-in stopped output; the path stays up kKeepMs longer
+     uint32_t inFlight;
+@@ -402,21 +406,19 @@ bool setupAmps() {
+     return found != 0;
+ }
+ 
+-void readAmpStatus() {
++void pollOneAmpStatus(unsigned amp) {
++    if (amp >= CS35_AMPS || !(native_audio_stats[6] & (1 << amp))) return;
+     Cs35Step steps[CS35_MAX_STEPS];
+     Cs35Run run;
+-    int32_t locked = 0, errors = 0;
+-    for (unsigned amp = 0; amp < CS35_AMPS; ++amp) {
+-        if (!(native_audio_stats[6] & (1 << amp))) continue;
+-        const unsigned n = cs35_status_program(steps);
+-        if (!runProgram(amp, steps, n, run)) continue;
+-        native_audio_amps[amp][2] = run.reads[0];
+-        native_audio_amps[amp][3] = run.reads[1];
+-        if (run.reads[1] & CS35_EINT2_PLL_LOCK) locked |= 1 << amp;
+-        if (run.reads[0] & CS35_EINT1_ERRORS) errors |= 1 << amp;
+-    }
+-    native_audio_stats[7] = locked;
+-    native_audio_stats[8] = errors;
++    const unsigned n = cs35_status_program(steps);
++    if (!runProgram(amp, steps, n, run)) return;
++    native_audio_amps[amp][2] = run.reads[0];
++    native_audio_amps[amp][3] = run.reads[1];
++    const int32_t bit = 1 << amp;
++    if (run.reads[1] & CS35_EINT2_PLL_LOCK) native_audio_stats[7] = native_audio_stats[7] | bit;
++    else native_audio_stats[7] = native_audio_stats[7] & ~bit;
++    if (run.reads[0] & CS35_EINT1_ERRORS) native_audio_stats[8] = native_audio_stats[8] | bit;
++    else native_audio_stats[8] = native_audio_stats[8] & ~bit;
+ }
+ 
+ void powerDownAmps() {
+@@ -521,7 +523,7 @@ void syncPlayback() {
+         gBaseLead = lead;
+         native_audio_sync[4] = (int32_t)lead;
+         const int64_t want = lead + 2 * (int64_t)kPeriodFrames;
+-        gAudio.ctl->lead_frames = (uint32_t)(want < (int64_t)kLeadFrames ? kLeadFrames : want > 24000 ? 24000 : want);
++        gAudio.ctl->lead_frames = (uint32_t)(want < (int64_t)kLeadFrames ? kLeadFrames : want > (int64_t)kMaxLeadFrames ? kMaxLeadFrames : want);
+         return;
+     }
+     const int64_t drift = lead - gBaseLead;
+@@ -612,6 +614,7 @@ void startOutput() {
+     c->out_frames = 0;
+     gAudio.inFlight = 0;
+     gAudio.statusRead = false;
++    gAudio.statusAmp = 0;
+     gAudio.running = true;
+     while (gAudio.inFlight < kInFlight && submit(gAudio.next)) gAudio.next++;
+     __atomic_or_fetch(&c->state, ShengAudioOutputRunning, __ATOMIC_ACQ_REL);
+@@ -698,7 +701,6 @@ void handle(const ArAnswer &a) {
+             if (!gAudio.tone) syncPlayback();
+             while (gAudio.inFlight < kInFlight && submit(gAudio.next)) gAudio.next++;
+         }
+-        if (gAudio.running && !gAudio.statusRead && gAudio.done - gAudio.first == 10) {readAmpStatus(); gAudio.statusRead = true;}
+     } else if (a.opcode == AR_OP_READ_DONE) {
+         captured(a);
+     } else if (a.opcode == GPR_OP_BASIC_RESULT && a.status) {
+@@ -721,6 +723,10 @@ void serve(uint32_t ms) {
+         }
+         ArAnswer a;
+         if (nextAnswer(a, gAudio.running || gAudio.capturing ? 100 : 1000)) handle(a);
++        if (!ms && gAudio.running && !gAudio.statusRead && gAudio.done - gAudio.first >= 10) {
++            pollOneAmpStatus(gAudio.statusAmp++);
++            if (gAudio.statusAmp >= CS35_AMPS) gAudio.statusRead = true;
++        }
+         if (end && nowMs() >= end) return;
+     }
+ }
+diff --git a/package/ShengAudioReach.c b/package/ShengAudioReach.c
+index 7e3e22d..33c045e 100644
+--- a/package/ShengAudioReach.c
++++ b/package/ShengAudioReach.c
+@@ -367,7 +367,7 @@ int ar_parse(const uint8_t *in, uint32_t length, ArAnswer *a)
+     case AR_OP_READ_DONE:
+         if (p.payload_bytes < 20) return ArBad;
+         a->status = le32(d); a->address = le32(d + 4) | (uint64_t)le32(d + 8) << 32; a->handle = le32(d + 12); a->data_bytes = le32(d + 16);
+-        a->offset = p.payload_bytes >= 24 ? le32(d + 20) : 0;   /* RD_SH_MEM_EP_DATA_BUFFER_DONE_V2: status, address, handle, size, offset */
++        a->offset = 0;   /* RD_SH_MEM_EP_DATA_BUFFER_DONE_V2 payload+20 is offset only on read buffer response; zero here */
+         return ArReadDone;
+     default:
+         return ArUnknown;

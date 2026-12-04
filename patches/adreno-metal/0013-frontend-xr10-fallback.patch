@@ -1,0 +1,103 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -160,6 +160,47 @@
+  struct sigaction action = {};
+  action.sa_sigaction = abortProbe; action.sa_flags = SA_SIGINFO;
+  sigaction(SIGABRT, &action, nullptr); sigaction(SIGSEGV, &action, nullptr); sigaction(SIGBUS, &action, nullptr);
++}
++static MTLPixelFormat normalizeXr10Format(MTLPixelFormat format) {
++ switch((uint64_t)format) {
++  case 552: // MTLPixelFormatBGRA10_XR
++  case 553: // MTLPixelFormatBGRA10_XR_sRGB
++  case 554: // MTLPixelFormatBGR10_XR
++  case 555: // MTLPixelFormatBGR10_XR_sRGB
++   return MTLPixelFormatRGBA16Float; // 115
++  default:
++   return format;
++ }
++}
++static IMP gOrigCaMetalLayerSetPixelFormat = nullptr;
++static void hookedCaMetalLayerSetPixelFormat(id self, SEL _cmd, MTLPixelFormat format) {
++ const MTLPixelFormat mapped = normalizeXr10Format(format);
++ if(mapped != format) {
++  static std::atomic<bool> logged{false};
++  if(!logged.exchange(true, std::memory_order_relaxed)) {
++   os_log(OS_LOG_DEFAULT, "native-metal: CAMetalLayer setPixelFormat %llu -> %llu (RGBA16Float) proc=%{public}s",
++    (unsigned long long)format, (unsigned long long)mapped, getprogname() ? getprogname() : "?");
++  }
++ }
++ if(gOrigCaMetalLayerSetPixelFormat) {
++  ((void (*)(id, SEL, MTLPixelFormat))gOrigCaMetalLayerSetPixelFormat)(self, _cmd, mapped);
++ }
++}
++static void installCaMetalLayerHook() {
++ static std::atomic<bool> installed{false};
++ if(installed.load(std::memory_order_acquire))return;
++ static std::mutex lock;
++ std::lock_guard<std::mutex> guard(lock);
++ if(installed.load(std::memory_order_relaxed))return;
++ Class cls = objc_getClass("CAMetalLayer");
++ if(!cls)return;
++ Method m = class_getInstanceMethod(cls, @selector(setPixelFormat:));
++ if(!m)return;
++ gOrigCaMetalLayerSetPixelFormat = method_setImplementation(m, (IMP)hookedCaMetalLayerSetPixelFormat);
++ installed.store(true, std::memory_order_release);
++}
++__attribute__((constructor)) static void installXr10CaMetalLayerHook() {
++ installCaMetalLayerHook();
+ }
+ static uint64_t gRegistryID;
+ static NSString *gName;
+@@ -1600,7 +1641,8 @@
+ }
+ static bool textureDescriptor(MTLTextureDescriptor *d,NmbTextureDescriptor *out) {
+  if(!d)return false;
+- *out={(uint64_t)d.textureType,(uint64_t)d.pixelFormat,d.width,d.height,d.depth,d.mipmapLevelCount,d.sampleCount,d.arrayLength,(uint64_t)d.usage,(uint64_t)d.resourceOptions,
++ installCaMetalLayerHook();
++ *out={(uint64_t)d.textureType,(uint64_t)normalizeXr10Format(d.pixelFormat),d.width,d.height,d.depth,d.mipmapLevelCount,d.sampleCount,d.arrayLength,(uint64_t)d.usage,(uint64_t)d.resourceOptions,
+        textureRotation(d),textureFlag(d,"framebufferOnly"),textureFlag(d,"isDrawable"),packedSwizzle(d.swizzle),(uint64_t)d.allowGPUOptimizedContents};
+  if(singleSample() && out->samples>1) {
+   out->samples=1;
+@@ -1671,16 +1713,19 @@
+  return (id<MTLTexture>)view;
+ }
+ - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format {
++ format=normalizeXr10Format(format);
+  if(isPvrtc(format))format=(MTLPixelFormat)pvrtcCarrier(format);
+  return [self view:nmb_texture_new_view(_handle,format,0,nullptr,nullptr,true)];
+ }
+ - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format textureType:(MTLTextureType)type levels:(NSRange)levels slices:(NSRange)slices {
+  const uint64_t l[2]={levels.location,levels.length},s[2]={slices.location,slices.length};
++ format=normalizeXr10Format(format);
+  if(isPvrtc(format))format=(MTLPixelFormat)pvrtcCarrier(format);
+  return [self view:nmb_texture_new_view(_handle,format,type,l,s,false)];
+ }
+ - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format textureType:(MTLTextureType)type levels:(NSRange)levels slices:(NSRange)slices swizzle:(MTLTextureSwizzleChannels)swizzle {
+  const uint64_t l[2]={levels.location,levels.length},r[2]={slices.location,slices.length};
++ format=normalizeXr10Format(format);
+  if(isPvrtc(format))format=(MTLPixelFormat)pvrtcCarrier(format);
+  return [self view:nmb_texture_new_view_swizzle(_handle,format,type,l,r,packedSwizzle(swizzle))];
+ }
+@@ -4797,9 +4842,10 @@
+  p->vertex_private_linked=p->linked[1].data();p->vertex_private_linked_count=p->linked[1].size();
+  p->fragment_linked=p->linked[2].data();p->fragment_linked_count=p->linked[2].size();
+  p->fragment_private_linked=p->linked[3].data();p->fragment_private_linked_count=p->linked[3].size();
++ installCaMetalLayerHook();
+  for(unsigned i=0;i<8;i++) {
+   MTLRenderPipelineColorAttachmentDescriptor *a=d.colorAttachments[i];
+-  p->colors[i]={(uint64_t)a.pixelFormat,(uint64_t)a.writeMask,(uint64_t)a.blendingEnabled,(uint64_t)a.sourceRGBBlendFactor,(uint64_t)a.destinationRGBBlendFactor,
++  p->colors[i]={(uint64_t)normalizeXr10Format(a.pixelFormat),(uint64_t)a.writeMask,(uint64_t)a.blendingEnabled,(uint64_t)a.sourceRGBBlendFactor,(uint64_t)a.destinationRGBBlendFactor,
+       (uint64_t)a.rgbBlendOperation,(uint64_t)a.sourceAlphaBlendFactor,(uint64_t)a.destinationAlphaBlendFactor,(uint64_t)a.alphaBlendOperation};
+  }
+  p->depth_format=d.depthAttachmentPixelFormat;p->stencil_format=d.stencilAttachmentPixelFormat;p->samples=singleSample()?1:d.rasterSampleCount;
+@@ -6147,8 +6193,9 @@
+   nmb_gpu_diagnostic_hook(frameRuntime);
+  }
+  if(!gDevice){NBLOG(@"native-metal: device refused: %s",nmb_last_error());return nil;}
++ installCaMetalLayerHook();
+  watchImportPressure();
+- os_log(OS_LOG_DEFAULT,"native-metal: v6 bounded-import-reclaim active (cap=%lluMiB, proc=%{public}s)",(unsigned long long)(heldImportBudgetBytes()>>20),getprogname()?:"?");
++ os_log(OS_LOG_DEFAULT,"native-metal: v9 bounded-import-reclaim+xr10 active (cap=%lluMiB, proc=%{public}s)",(unsigned long long)(heldImportBudgetBytes()>>20),getprogname()?:"?");
+  logFlowCounts();
+  logClientWork();
+  logClientMemory();

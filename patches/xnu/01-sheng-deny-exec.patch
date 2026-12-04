@@ -1,0 +1,21 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7608,6 +7608,18 @@
+ 	if (native_exec_denied(vp)) {
+ 		return EPERM;
+ 	}
++#if XNU_TARGET_OS_OSX
++	extern int sheng_deny_exec_path(const char *) __attribute__((weak_import));
++	if (sheng_deny_exec_path && p != initproc) {
++		char *sheng_path = zalloc(ZV_NAMEI);
++		int sheng_len = MAXPATHLEN;
++		bool sheng_denied = (vn_getpath(vp, sheng_path, &sheng_len) == 0 && sheng_deny_exec_path(sheng_path));
++		zfree(ZV_NAMEI, sheng_path);
++		if (sheng_denied) {
++			return EPERM;
++		}
++	}
++#endif
+ 
+ 	/* Get the file attributes that we will be using here and elsewhere */
+ 	VATTR_INIT(vap);

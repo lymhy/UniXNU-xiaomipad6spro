@@ -1,0 +1,23 @@
+diff --git a/board.toml b/board.toml
+index 2f25932..ed87e2d 100644
+--- a/board.toml
++++ b/board.toml
+@@ -254,6 +254,18 @@ ramdisk_max_bytes = 199229440
+     # CoreBrightness -[BrightnessSystemInternal init] forces Mode 3 (VMBLControl) when vmm-present=1;
+     # switch `movz w8, #0x3` -> `movz w8, #0x1` so physical BLControl attaches AppleARMBacklight while keeping vmm-present=1.
+     "dyld_shared_cache_arm64e.15,63b7ca8,68008052,28008052",
++    # System Settings -> Storage (Storage.appex): whole-disk APFS physical stores have no MBR/GPT partitionChildren,
++    # so DisksController.fetchDisks() omits userVolume (either returning [] or only mounted .dmg volumes) and overwrites
++    # the valid /System/Volumes/Data placeholder. Short-circuit the weak delegate load on all 4 didUpdateDisks exits
++    # in both arm64e slices (Slice 1 cpusub=2: 13b760/13bef8/13ce40/13dc90; Slice 2 cpusub=0xc: 2348c0/23500c/235ee4/236cc4).
++    "Storage,13b760,3e230194,000080d2",
++    "Storage,13bef8,58210194,000080d2",
++    "Storage,13ce40,861d0194,000080d2",
++    "Storage,13dc90,f2190194,000080d2",
++    "Storage,2348c0,24190194,000080d2",
++    "Storage,23500c,51170194,000080d2",
++    "Storage,235ee4,9b130194,000080d2",
++    "Storage,236cc4,23100194,000080d2",
+ ]
+ 
+ ["os_overrides"."macos-27.3-26C5035r"."payload"."install"]

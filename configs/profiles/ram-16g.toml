@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# 16 GiB LPDDR5x memory tier preset (within DarwinBoot's 13 GiB window limit; community validation).
+[ram]
+ram_gb = 16
+tier_status = "community"
+dram_low_bank_size = "0x80000000"
+owned_memory_size = "0x340000000"
+kern_maxvnodes = 212992
+uefi_high_ram_base = "0x8c0000000"
+uefi_high_ram_max_end = "0xc00000000"
+owned_memory_excluded_ranges = 64
+owned_memory_outside_ranges = 64
+owned_memory_outside_reserved = ["0xd0000000:0x10000"]

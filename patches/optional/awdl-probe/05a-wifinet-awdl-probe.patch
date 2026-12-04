@@ -1,0 +1,81 @@
+diff --git a/package/WifiNet.cpp b/package/WifiNet.cpp
+--- a/package/WifiNet.cpp
++++ b/package/WifiNet.cpp
+@@ -34,6 +34,7 @@ extern "C" {
+ #include <kern/thread_call.h>
+ #include <sys/systm.h>
+ #include <sys/proc.h>
++#include <sys/sysctl.h>
+ #include <stdarg.h>
+ #include "nw_abi.h"
+ #include "nw_control_endpoint.h"
+@@ -1057,6 +1058,50 @@ void autoJoin(void *, wait_result_t) {
+   thread_terminate(current_thread());
+ }
+ 
++struct sysctl_oid gShengAwdlProbeOid;
++struct sysctl_oid gShengAwdlProbeResultOid;
++volatile uint32_t gAwdlSysctlReg = 0;
++
++int sheng_awdl_probe_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
++  int v = nw_wifi_awdl_probe_state();
++  int err = SYSCTL_OUT(req, &v, sizeof v);
++  if (err || !req->newptr) return err;
++  err = SYSCTL_IN(req, &v, sizeof v);
++  if (err) return err;
++  const int r = nw_wifi_awdl_probe_request(v);
++  if (r == 0) sheng_wifi_wake();
++  return r < 0 ? -r : 0;
++}
++
++int sheng_awdl_probe_result_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
++  char copy[768];
++  nw_wifi_awdl_probe_result(copy, static_cast<int>(sizeof copy));
++  return SYSCTL_OUT(req, copy, strlen(copy) + 1);
++}
++
++void registerAwdlProbeSysctls() {
++  if (__atomic_exchange_n(&gAwdlSysctlReg, 1u, __ATOMIC_ACQ_REL) != 0u) return;
++  gShengAwdlProbeOid.oid_parent = &sysctl__machdep_children;
++  gShengAwdlProbeOid.oid_number = OID_AUTO;
++  gShengAwdlProbeOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
++  gShengAwdlProbeOid.oid_name = "sheng_awdl_probe";
++  gShengAwdlProbeOid.oid_handler = sheng_awdl_probe_sysctl;
++  gShengAwdlProbeOid.oid_fmt = "I";
++  gShengAwdlProbeOid.oid_descr = "Trigger opt-in WCN7850 AWDL frame TX probe (1..5)";
++  gShengAwdlProbeOid.oid_version = SYSCTL_OID_VERSION;
++  sysctl_register_oid(&gShengAwdlProbeOid);
++
++  gShengAwdlProbeResultOid.oid_parent = &sysctl__machdep_children;
++  gShengAwdlProbeResultOid.oid_number = OID_AUTO;
++  gShengAwdlProbeResultOid.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
++  gShengAwdlProbeResultOid.oid_name = "sheng_awdl_probe_result";
++  gShengAwdlProbeResultOid.oid_handler = sheng_awdl_probe_result_sysctl;
++  gShengAwdlProbeResultOid.oid_fmt = "A";
++  gShengAwdlProbeResultOid.oid_descr = "Latest WCN7850 AWDL frame TX probe result";
++  gShengAwdlProbeResultOid.oid_version = SYSCTL_OID_VERSION;
++  sysctl_register_oid(&gShengAwdlProbeResultOid);
++}
++
+ }  // namespace
+ 
+ // Rows for the board log (none before the network side started): what the receive path handed to the stack, the sizes of its
+@@ -1085,6 +1130,7 @@ extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) {
+   if (gGrp) return;   // the ifnet comes later there
+ #endif
+   memcpy(gMac, mac, 6);
++  registerAwdlProbeSysctls();
+   gGrp = lck_grp_alloc_init("wifi-net", LCK_GRP_ATTR_NULL); gLock = lck_mtx_alloc_init(gGrp, LCK_ATTR_NULL);
+   { uint32_t diagnostics = 0; PE_parse_boot_argn("log-wifi", &diagnostics, sizeof diagnostics); gRxProfile = diagnostics != 0; }
+ #if SHENG_WIFI_ETHERNET
+diff --git a/scripts/build-ath12k-wifi.py b/scripts/build-ath12k-wifi.py
+--- a/scripts/build-ath12k-wifi.py
++++ b/scripts/build-ath12k-wifi.py
+@@ -105,6 +105,7 @@ keep = {'_nw_wifi_start', '_nw_wifi_step', '_nw_wifi_stop', '_nw_wifi_stats', '_
+ keep.update({'_nw_wifi_control_transport_set', '_nw_wifi_control_attach', '_nw_wifi_control_detach',
+              '_nw_wifi_control_receive', '_nw_wifi_control_writable', '_nw_wifi_control_stats_get'})
+ keep.add('_nw_wifi_set_platform')
++keep.update({'_nw_wifi_awdl_probe_request', '_nw_wifi_awdl_probe_state', '_nw_wifi_awdl_probe_result'})
+ objs = [o for _, o, _ in jobs]
+ names = set()
+ llvm = Path(subprocess.run(['brew', '--prefix', 'llvm'], check=True, capture_output=True, text=True).stdout.strip()) / 'bin'
