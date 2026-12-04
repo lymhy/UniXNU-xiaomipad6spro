@@ -24,13 +24,13 @@ $(BUILD)/selector.o: selector.c bootflag.h selector_fdt.h | $(BUILD)
 	$(AARCH64_CC) $(TARGET_CFLAGS) selector.c -o $@
 
 check-relocs: $(BUILD)/selector.o
-	@relocs=$$($(AARCH64_OBJDUMP) -r $< | grep -v 'R_AARCH64_CALL26\|R_AARCH64_JUMP26\|file format\|RELOCATION' || true); \
+	@relocs=$$($(AARCH64_OBJDUMP) -r $< | grep 'R_AARCH64' | grep -v 'R_AARCH64_CALL26\|R_AARCH64_JUMP26' || true); \
 	if [ -n "$$(echo "$$relocs" | tr -d '[:space:]')" ]; then \
 		echo "Unexpected relocations in selector.o:"; \
 		echo "$$relocs"; \
 		exit 1; \
 	fi
-	@$(AARCH64_OBJDUMP) -h $< | awk '/ALLOC/{if (sec != ".text" && sec !~ /^\.note\./) {print "Unexpected ALLOC section:", sec; bad=1}} {sec=$$2} END{exit bad}'
+	@$(AARCH64_OBJDUMP) -h $< | awk '/ALLOC/{if (sz !~ /^0+$$/ && sec != ".text" && sec !~ /^\.note\./) {print "Unexpected non-empty ALLOC section:", sec, "size=" sz; bad=1}} {sec=$$2; sz=$$3} END{exit bad}'
 
 $(BUILD)/selector.elf: $(BUILD)/selector.o check-relocs
 	$(AARCH64_LD) -nostdlib -static -Ttext=0x0 -e 0x0 $< -o $@
