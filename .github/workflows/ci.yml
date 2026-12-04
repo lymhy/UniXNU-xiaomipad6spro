@@ -37,3 +37,18 @@ jobs:
         run: |
           make -C firmware/selector
           test -s firmware/selector/build/selector.bin
+          python3 - <<'EOF'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, ".")
+          from tests.test_pack_triboot import make_synthetic_stock_boot
+          from tooling.firmware.pack_triboot import pack_triboot_image, unpack_stock_boot_image, verify_triboot_image
+
+          sel = Path("firmware/selector/build/selector.bin").read_bytes()
+          stock = make_synthetic_stock_boot()
+          combined, info = pack_triboot_image(stock, sel, b"SHIM" + b"\xAB" * 8188)
+          ver = verify_triboot_image(combined)
+          recovered = unpack_stock_boot_image(combined)
+          assert len(recovered) > 0 and ver["uefi_size"] == 8192
+          print("Verified compiled AArch64 selector.bin:", len(sel), "B, info:", info)
+          EOF
