@@ -1,0 +1,34 @@
+name: diag-preinstalled (macos-26-intel)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  diag:
+    runs-on: macos-26-intel
+    timeout-minutes: 12
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_ANALYTICS: 1
+    steps:
+      - name: Inspect preinstalled LLVM toolchain
+        run: |
+          for v in 20 22; do
+            echo "=== llvm@$v ==="
+            ls -l "/usr/local/opt/llvm@$v/bin/" 2>/dev/null | grep -E 'llvm-(lib|rc|nm|objcopy)|lld-link|clang$' || true
+            for t in llvm-lib llvm-rc llvm-nm llvm-objcopy lld-link; do
+              p="/usr/local/opt/llvm@$v/bin/$t"
+              [ -x "$p" ] && { echo -n "$t: "; "$p" --version 2>&1 | head -1; }
+            done
+          done
+          echo "=== unifdef / dtc / bison ==="
+          for t in unifdef dtc bison; do printf '%-10s ' "$t"; command -v "$t" || echo MISSING; done
+      - name: Install only missing bottle-backed formulas
+        run: |
+          brew install -v --force-bottle dtc bison unifdef
+      - name: Try mtools alone
+        run: |
+          time brew install mtools
