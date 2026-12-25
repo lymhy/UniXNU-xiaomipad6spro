@@ -15,20 +15,20 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p /tmp/bottles /usr/local/bin
-          for spec in "llvm@17:17.0.6" "lld@19:19.1.7"; do
-            name="${spec%%:*}"; ver="${spec##*:}"
-            echo "=== $name $ver ==="
-            digest=$(curl -fsSL "https://ghcr.io/v2/homebrew/core/${name}/manifests/${ver}" \
-              | python3 -c 'import sys,json;d=json.load(sys.stdin);print(d["layers"][0]["digest"].split(":")[1])')
-            echo "blob=$digest"
-            curl -fsSL "https://ghcr.io/v2/homebrew/core/${name}/blobs/sha256:${digest}" \
-              -o "/tmp/bottles/${name}.tar.gz"
-            mkdir -p "/tmp/bottles/${name}"
-            tar -xzf "/tmp/bottles/${name}.tar.gz" -C "/tmp/bottles/${name}"
-            find "/tmp/bottles/${name}" -maxdepth 5 -type f \( -name 'llvm-lib' -o -name 'llvm-rc' -o -name 'llvm-nm' -o -name 'llvm-objcopy' -o -name 'lld-link' -o -name 'libLLVM*.dylib' \) -print
+          for spec in "llvm/17:17.0.6:llvm@17:tahoe" "lld/19:19.1.7:lld@19:sonoma"; do
+            IFS=: read -r repo ver name tag <<< "$spec"
+            echo "=== $name $ver ($tag) ==="
+            info=$(curl -fsSL "https://formulae.brew.sh/api/formula/${name}.json" \
+              | python3 -c 'import sys,json;d=json.load(sys.stdin);print(d["bottle"]["stable"]["files"][sys.argv[1]]["url"])' "$tag")
+            token=$(curl -fsSL "https://ghcr.io/token?scope=repository:homebrew/core/${repo}:pull&service=ghcr.io" \
+              | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])')
+            echo "url=$info"
+            curl -fsSL -H "Authorization: Bearer $token" "$info" -o "/tmp/bottles/${repo//\//_}.tar.gz"
+            mkdir -p "/tmp/bottles/${repo//\//_}"
+            tar -xzf "/tmp/bottles/${repo//\//_}.tar.gz" -C "/tmp/bottles/${repo//\//_}"
           done
-          LLVM_DIR=$(dirname "$(find /tmp/bottles/llvm@17 -name llvm-lib -type f | head -1)")
-          LLD_DIR=$(dirname "$(find /tmp/bottles/lld@19 -name lld-link -type f | head -1)")
+          LLVM_DIR=$(dirname "$(find /tmp/bottles/llvm_17 -name llvm-lib -type f | head -1)")
+          LLD_DIR=$(dirname "$(find /tmp/bottles/lld_19 -name lld-link -type f | head -1)")
           echo "LLVM_DIR=$LLVM_DIR"
           echo "LLD_DIR=$LLD_DIR"
           export DYLD_FALLBACK_LIBRARY_PATH="$(dirname "$LLVM_DIR")/lib:$(dirname "$LLD_DIR")/lib"
