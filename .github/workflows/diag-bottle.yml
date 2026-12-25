@@ -1,0 +1,40 @@
+name: diag-bottle (manual bottle extract)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  diag:
+    runs-on: macos-26-intel
+    timeout-minutes: 15
+    steps:
+      - name: Extract llvm@17 and lld@19 bottles directly
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/bottles /usr/local/bin
+          for spec in "llvm@17:17.0.6" "lld@19:19.1.7"; do
+            name="${spec%%:*}"; ver="${spec##*:}"
+            echo "=== $name $ver ==="
+            digest=$(curl -fsSL "https://ghcr.io/v2/homebrew/core/${name}/manifests/${ver}" \
+              | python3 -c 'import sys,json;d=json.load(sys.stdin);print(d["layers"][0]["digest"].split(":")[1])')
+            echo "blob=$digest"
+            curl -fsSL "https://ghcr.io/v2/homebrew/core/${name}/blobs/sha256:${digest}" \
+              -o "/tmp/bottles/${name}.tar.gz"
+            mkdir -p "/tmp/bottles/${name}"
+            tar -xzf "/tmp/bottles/${name}.tar.gz" -C "/tmp/bottles/${name}"
+            find "/tmp/bottles/${name}" -maxdepth 5 -type f \( -name 'llvm-lib' -o -name 'llvm-rc' -o -name 'llvm-nm' -o -name 'llvm-objcopy' -o -name 'lld-link' -o -name 'libLLVM*.dylib' \) -print
+          done
+          LLVM_DIR=$(dirname "$(find /tmp/bottles/llvm@17 -name llvm-lib -type f | head -1)")
+          LLD_DIR=$(dirname "$(find /tmp/bottles/lld@19 -name lld-link -type f | head -1)")
+          echo "LLVM_DIR=$LLVM_DIR"
+          echo "LLD_DIR=$LLD_DIR"
+          export DYLD_FALLBACK_LIBRARY_PATH="$(dirname "$LLVM_DIR")/lib:$(dirname "$LLD_DIR")/lib"
+          for t in llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            ln -sf "$LLVM_DIR/$t" "/usr/local/bin/$t"
+            "/usr/local/bin/$t" --version 2>&1 | head -2
+          done
+          ln -sf "$LLD_DIR/lld-link" "/usr/local/bin/lld-link"
+          "/usr/local/bin/lld-link" --version 2>&1 | head -2
