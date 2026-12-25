@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+name: build-f2fs-shrink
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - name: Install compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential
+
+      - name: Fetch official f2fs-shrink.c
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/UniXNU/UniXNU/main/scripts/dual_sys/f2fs-shrink.c" -o f2fs-shrink.c
+          sha256sum f2fs-shrink.c
+
+      - name: Compile static aarch64 helper
+        run: |
+          gcc -static -O2 -Wall -Wextra -Werror f2fs-shrink.c -o f2fs-shrink
+          file f2fs-shrink
+          chmod +x f2fs-shrink
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: f2fs-shrink-aarch64
+          if-no-files-found: error
+          path: f2fs-shrink
