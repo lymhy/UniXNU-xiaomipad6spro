@@ -27,14 +27,19 @@ jobs:
             mkdir -p "/tmp/bottles/${repo//\//_}"
             tar -xzf "/tmp/bottles/${repo//\//_}.tar.gz" -C "/tmp/bottles/${repo//\//_}"
           done
-          LLVM_DIR=$(dirname "$(find /tmp/bottles/llvm_17 -name llvm-lib -type f | head -1)")
-          LLD_DIR=$(dirname "$(find /tmp/bottles/lld_19 -name lld-link -type f | head -1)")
+          echo "=== llvm bin ==="; find /tmp/bottles/llvm_17 -path '*/bin/*' -maxdepth 6 | head -40
+          echo "=== lld bin ==="; find /tmp/bottles/lld_19 -path '*/bin/*' -maxdepth 6 | head -40
+          LLVM_DIR=$(dirname "$(find /tmp/bottles/llvm_17 -name 'llvm-lib*' -type f | head -1)")
+          LLD_DIR=$(dirname "$(find /tmp/bottles/lld_19 -name 'lld-link*' -type f | head -1)")
           echo "LLVM_DIR=$LLVM_DIR"
           echo "LLD_DIR=$LLD_DIR"
           export DYLD_FALLBACK_LIBRARY_PATH="$(dirname "$LLVM_DIR")/lib:$(dirname "$LLD_DIR")/lib"
           for t in llvm-lib llvm-rc llvm-nm llvm-objcopy; do
-            ln -sf "$LLVM_DIR/$t" "/usr/local/bin/$t"
+            src=$(find "$LLVM_DIR" -maxdepth 1 -name "${t}*" -type f | head -1)
+            echo "src=$src"
+            ln -sf "$src" "/usr/local/bin/$t"
             "/usr/local/bin/$t" --version 2>&1 | head -2
           done
-          ln -sf "$LLD_DIR/lld-link" "/usr/local/bin/lld-link"
+          src=$(find "$LLD_DIR" -maxdepth 1 -name 'lld-link*' -type f | head -1)
+          ln -sf "$src" "/usr/local/bin/lld-link"
           "/usr/local/bin/lld-link" --version 2>&1 | head -2
