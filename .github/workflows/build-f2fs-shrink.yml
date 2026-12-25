@@ -17,9 +17,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential
 
-      - name: Fetch official f2fs-shrink.c
+      - name: Checkout builder repository
+        uses: actions/checkout@v4
+
+      - name: Stage adapted f2fs-shrink.c
         run: |
-          curl -fsSL "https://raw.githubusercontent.com/UniXNU/UniXNU/main/scripts/dual_sys/f2fs-shrink.c" -o f2fs-shrink.c
+          cp tools/dual_sys_c/f2fs-shrink.c f2fs-shrink.c
           sha256sum f2fs-shrink.c
 
       - name: Compile static aarch64 helper
