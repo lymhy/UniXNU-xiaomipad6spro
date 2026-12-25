@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+name: extract-macos-sdk
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pack-sdk:
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - name: Select newest available Xcode
+        run: |
+          XCODE_DEV=""
+          for candidate in /Applications/Xcode_27.*.app /Applications/Xcode_26.6.app /Applications/Xcode.app; do
+            if [ -d "$candidate/Contents/Developer" ]; then
+              XCODE_DEV="$candidate/Contents/Developer"
+              break
+            fi
+          done
+          [ -n "$XCODE_DEV" ] || { echo "No Xcode found" >&2; exit 1; }
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
+
+      - name: Pack MacOSX.sdk as tar.zst
+        run: |
+          SDK="$(xcrun --sdk macosx --show-sdk-path)"
+          echo "SDK=$SDK"
+          echo "SDK_VERSION=$(xcrun --sdk macosx --show-sdk-version)" | tee sdk-version.txt
+          sudo brew install zstd || true
+          tar -C "$(dirname "$SDK")" -cf - "$(basename "$SDK")" | zstd -T0 -o MacOSX.sdk.tar.zst
+          ls -lh MacOSX.sdk.tar.zst
+          zstd -t MacOSX.sdk.tar.zst
+
+      - name: Upload SDK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-sdk
+          if-no-files-found: error
+          path: |
+            MacOSX.sdk.tar.zst
+            sdk-version.txt
