@@ -30,6 +30,15 @@ jobs:
               files=f.get("bottle",{}).get("stable",{}).get("files",{})
               print(f["name"], f["versions"]["stable"], list(files.keys()))
           '
-      - name: Timed force-bottle install
+      - name: Preinstalled tools
         run: |
+          for t in cmake ninja zstd mtools pkgconf openssl glslang ipsw; do
+            printf '%-12s ' "$t"; command -v "$t" || echo MISSING
+          done
+          brew list --versions | grep -E '^(cmake|ninja|zstd|mtools|pkgconf|openssl@3|glslang|llvm|lld)' || true
+      - name: Pin cmake and install bottle-backed tools
+        run: |
+          brew pin cmake || true
           time brew install -v --force-bottle dtc bison unifdef llvm@17 lld@19
+          command -v cmake; cmake --version | head -1
+          ls -l "$(brew --prefix llvm@17)/bin/llvm-lib" "$(brew --prefix lld@19)/bin/lld-link"
