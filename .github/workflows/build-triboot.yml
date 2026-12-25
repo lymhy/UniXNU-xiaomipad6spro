@@ -113,7 +113,7 @@ jobs:
         run: |
           mkdir -p inputs
           gh release download "$INPUTS_TAG" --repo "$INPUTS_REPO" --dir inputs \
-            -p 'stock-boot_a.7z' -p 'MacOSX*.sdk.tar.*' -p 'scratch-data.img*' -p 'data.dbr'
+            -p 'stock-boot_a.7z' -p 'MacOSX*.sdk.tar.*' -p 'scratch-data.img*' -p 'data.dbr' -p 'device.local.toml'
           7z x -y -oinputs inputs/stock-boot_a.7z
           test -s inputs/stock-boot_a.img
           SDK_ARCHIVE="$(ls inputs/MacOSX*.sdk.tar.* 2>/dev/null | head -n 1)"
@@ -132,13 +132,18 @@ jobs:
 
       - name: Configure compile-time identity & partition geometry
         run: |
-          ./sheng-build config init --random-identity \
-            --ram-gb "${{ inputs.ram_gb }}" \
-            --storage-mode "${{ inputs.storage_mode }}" \
-            --macos-part-label macos \
-            --macos-first-lba "${{ inputs.macos_first_lba }}" \
-            --macos-last-lba "${{ inputs.macos_last_lba }}" \
-            --data-gib "${{ inputs.data_gib }}"
+          if [ -s inputs/device.local.toml ]; then
+            cp inputs/device.local.toml configs/device.local.toml
+            echo "Using fixed per-device identity from inputs/device.local.toml"
+          else
+            ./sheng-build config init --random-identity \
+              --ram-gb "${{ inputs.ram_gb }}" \
+              --storage-mode "${{ inputs.storage_mode }}" \
+              --macos-part-label macos \
+              --macos-first-lba "${{ inputs.macos_first_lba }}" \
+              --macos-last-lba "${{ inputs.macos_last_lba }}" \
+              --data-gib "${{ inputs.data_gib }}"
+          fi
           ./sheng-build config validate
           ./sheng-build config resolve
 
