@@ -1,0 +1,30 @@
+name: diag-lld (llvm@17 bottle lld-link)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  diag:
+    runs-on: macos-26-intel
+    timeout-minutes: 15
+    steps:
+      - name: Test llvm@17 bottle lld-link
+        run: |
+          set -euo pipefail
+          url=$(curl -fsSL "https://formulae.brew.sh/api/formula/llvm@17.json" \
+            | python3 -c 'import sys,json;d=json.load(sys.stdin);print(d["bottle"]["stable"]["files"]["tahoe"]["url"])')
+          token=$(curl -fsSL "https://ghcr.io/token?scope=repository:homebrew/core/llvm/17:pull&service=ghcr.io" \
+            | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])')
+          curl -fsSL -H "Authorization: Bearer $token" "$url" -o "$RUNNER_TEMP/llvm17.tar.gz"
+          mkdir -p "$RUNNER_TEMP/llvm17"
+          tar -xzf "$RUNNER_TEMP/llvm17.tar.gz" -C "$RUNNER_TEMP/llvm17"
+          BIN=$(find "$RUNNER_TEMP/llvm17" -type d -name bin | head -1)
+          echo "BIN=$BIN"
+          ls -l "$BIN" | grep -E 'lld|llvm-(lib|rc|nm|objcopy)' || true
+          "$BIN/lld-link" --version 2>&1 | head -3 || true
+          for t in llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            echo -n "$t: "; "$BIN/$t" --version 2>&1 | head -1 || true
+          done
