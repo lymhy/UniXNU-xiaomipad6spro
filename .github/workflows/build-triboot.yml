@@ -113,17 +113,21 @@ jobs:
         run: |
           mkdir -p inputs
           gh release download "$INPUTS_TAG" --repo "$INPUTS_REPO" --dir inputs \
-            -p 'stock-boot_a.7z' -p 'MacOSX.sdk.tar.zst' -p 'scratch-data.img*'
+            -p 'stock-boot_a.7z' -p 'MacOSX*.sdk.tar.*' -p 'scratch-data.img*' -p 'data.dbr'
           7z x -y -oinputs inputs/stock-boot_a.7z
           test -s inputs/stock-boot_a.img
-          test -s inputs/MacOSX.sdk.tar.zst
-          zstd -dc inputs/MacOSX.sdk.tar.zst | tar -xf - -C inputs
+          SDK_ARCHIVE="$(ls inputs/MacOSX*.sdk.tar.* 2>/dev/null | head -n 1)"
+          test -n "$SDK_ARCHIVE"
+          tar -xf "$SDK_ARCHIVE" -C inputs
+          if [ ! -d inputs/MacOSX.sdk ]; then
+            mv inputs/MacOSX*.sdk inputs/MacOSX.sdk
+          fi
           test -d inputs/MacOSX.sdk
           # Data seed may be named scratch-data.img or data.dbr
           SEED="$(ls inputs/scratch-data.img inputs/data.dbr 2>/dev/null | head -n 1)"
           test -n "$SEED"
           cp "$SEED" ./scratch-data.img
-          sha256sum inputs/stock-boot_a.7z inputs/MacOSX.sdk.tar.zst "$SEED" \
+          sha256sum inputs/stock-boot_a.7z "$SDK_ARCHIVE" "$SEED" \
             | tee inputs/inputs-manifest.sha256
 
       - name: Configure compile-time identity & partition geometry
