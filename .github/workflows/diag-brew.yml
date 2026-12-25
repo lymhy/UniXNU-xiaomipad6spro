@@ -1,0 +1,35 @@
+name: diag-brew (macos-26-intel)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  diag:
+    runs-on: macos-26-intel
+    timeout-minutes: 12
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_ANALYTICS: 1
+    steps:
+      - name: Environment
+        run: |
+          sw_vers
+          brew --version
+          brew config
+          uname -m
+      - name: Bottle availability
+        run: |
+          brew info --json=v2 llvm@17 lld@19 dtc bison unifdef cmake zstd openssl@3 glslang ninja pkgconf mtools \
+            | python3 -c '
+          import sys,json
+          d=json.load(sys.stdin)
+          for f in d["formulae"]:
+              files=f.get("bottle",{}).get("stable",{}).get("files",{})
+              print(f["name"], f["versions"]["stable"], list(files.keys()))
+          '
+      - name: Timed force-bottle install
+        run: |
+          time brew install -v --force-bottle dtc bison unifdef llvm@17 lld@19
