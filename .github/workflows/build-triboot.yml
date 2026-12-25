@@ -80,7 +80,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential git python3 curl wget jq cmake pkg-config libssl-dev \
-            mtools device-tree-compiler zstd ninja-build meson \
+            mtools device-tree-compiler zstd ninja-build meson p7zip-full \
             gcc-aarch64-linux-gnu clang lld liblzma-dev libxml2-dev \
             libncurses-dev libsqlite3-dev uuid-dev bc flex bison
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
@@ -113,14 +113,17 @@ jobs:
         run: |
           mkdir -p inputs
           gh release download "$INPUTS_TAG" --repo "$INPUTS_REPO" --dir inputs \
-            -p 'stock-boot_a.img' -p 'MacOSX.sdk.tar.zst' -p 'scratch-data.img'
+            -p 'stock-boot_a.7z' -p 'MacOSX.sdk.tar.zst' -p 'scratch-data.img*'
+          7z x -y -oinputs inputs/stock-boot_a.7z
           test -s inputs/stock-boot_a.img
-          test -s inputs/scratch-data.img
           test -s inputs/MacOSX.sdk.tar.zst
           zstd -dc inputs/MacOSX.sdk.tar.zst | tar -xf - -C inputs
           test -d inputs/MacOSX.sdk
-          cp inputs/scratch-data.img ./scratch-data.img
-          sha256sum inputs/stock-boot_a.img inputs/scratch-data.img inputs/MacOSX.sdk.tar.zst \
+          # Data seed may be named scratch-data.img or data.dbr
+          SEED="$(ls inputs/scratch-data.img inputs/data.dbr 2>/dev/null | head -n 1)"
+          test -n "$SEED"
+          cp "$SEED" ./scratch-data.img
+          sha256sum inputs/stock-boot_a.7z inputs/MacOSX.sdk.tar.zst "$SEED" \
             | tee inputs/inputs-manifest.sha256
 
       - name: Configure compile-time identity & partition geometry
@@ -170,7 +173,16 @@ jobs:
             --esp-root out/esp-staging \
             --uefi "$WORKDIR/src/uefi-sheng"
 
-      - name: Upload build artifacts
+      - name: Split SHNGROOT root image for artifact upload
+        run: |
+          ROOT_IMG="$(find "$WORKDIR/src/UniXNU/out" -name 'userdata-root.img' -type f 2>/dev/null | head -n 1)"
+          if [ -n "$ROOT_IMG" ]; then
+            mkdir -p out/rootfs-parts
+            split -b 1500m -d -a 2 "$ROOT_IMG" out/rootfs-parts/root.part-
+            sha256sum "$ROOT_IMG" | tee out/rootfs-parts/root.sha256
+          fi
+
+      - name: Upload boot + ESP artifacts
         uses: actions/upload-artifact@v4
         with:
           name: sheng-boot-triboot-${{ inputs.ram_gb }}gb-${{ inputs.storage_mode }}
@@ -180,3 +192,11 @@ jobs:
             out/esp-staging/EFI/UniXNU/
             out/resolved/
             inputs/inputs-manifest.sha256
+
+      - name: Upload SHNGROOT rootfs parts
+        if: hashFiles('out/rootfs-parts/*') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-rootfs-parts-${{ inputs.ram_gb }}gb
+          retention-days: 1
+          path: out/rootfs-parts/
