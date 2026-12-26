@@ -88,10 +88,12 @@ jobs:
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           export PATH="$HOME/.cargo/bin:$PATH"
           rustup target add aarch64-apple-darwin
-          # LLD >= 24 is required for LC_DYLD_CHAINED_FIXUPS in userspace Mach-O bundles
-          if ! command -v ld64.lld-24 >/dev/null 2>&1; then
-            echo "::warning::ld64.lld-24 not found; install LLVM >= 24 before GPU/audio build"
+          # lld is a multi-call binary; Ubuntu's package does not ship the ld64.lld name.
+          if ! command -v ld64.lld >/dev/null 2>&1; then
+            LLD_BIN="$(command -v ld.lld || command -v lld)"
+            sudo ln -sf "$(readlink -f "$LLD_BIN")" /usr/local/bin/ld64.lld
           fi
+          ld64.lld --version | head -1
 
       - name: Install blacktop/ipsw >= 3.1.500
         run: |
@@ -155,7 +157,9 @@ jobs:
         id: cache-toolchain
         uses: actions/cache/restore@v4
         with:
-          path: ${{ github.workspace }}/../work/toolchain
+          path: |
+            ${{ runner.workspace }}/work/toolchain
+            ${{ runner.workspace }}/work/bin
           key: unixnu-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pins.toml', 'tooling/linux/setup_toolchain.sh') }}
 
       - name: Build zero-Xcode cross toolchain
@@ -175,7 +179,9 @@ jobs:
         if: steps.cache-toolchain.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
-          path: ${{ github.workspace }}/../work/toolchain
+          path: |
+            ${{ runner.workspace }}/work/toolchain
+            ${{ runner.workspace }}/work/bin
           key: unixnu-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pins.toml', 'tooling/linux/setup_toolchain.sh') }}
 
       - name: Add helper tools to PATH
@@ -185,7 +191,7 @@ jobs:
           echo "${{ github.workspace }}/../work/toolchain/CommandLineTools/usr/bin" >> "$GITHUB_PATH"
 
       - name: Host doctor
-        run: ./sheng-build doctor --macos-sdk inputs/MacOSX.sdk --scratch-data inputs/scratch-data.img
+        run: ./sheng-build doctor --macos-sdk inputs/MacOSX.sdk --scratch-data ./scratch-data.img
 
       - name: Build boot-triboot.img
         run: |
