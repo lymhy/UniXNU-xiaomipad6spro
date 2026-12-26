@@ -36,17 +36,31 @@ OLD_VERIFIED_ROOT = """subprocess.run(['xcrun', 'clang', '-std=c11', '-Wall', '-
 
 NEW_VERIFIED_ROOT = """import platform as _pf, os as _os, shutil as _sh
 if _pf.system() == 'Linux':
-    # Never let the UniXNU CLT clang shim (CROSS_CLANG / DARWIN_TRIPLE) hijack
-    # this host-only verifier build; use the system compiler with a clean env.
+    # Never let the UniXNU CLT clang shim (CROSS_CLANG / DARWIN_TRIPLE / PATH)
+    # hijack this host-only verifier build. Scrub every shim-related variable
+    # AND replace PATH with the plain system dirs, so no child of the compiler
+    # can resolve clang/cc/ld from the toolchain's CommandLineTools/usr/bin.
     _env = {k: v for k, v in _os.environ.items()
             if k not in ('CROSS_CLANG', 'DARWIN_TRIPLE', 'CROSS_EXTRA_FLAGS',
-                         'XNU_CLANG_DROP_FLAGS', 'XNU_TOOLCHAIN_BIN', 'CCC_OVERRIDE_OPTIONS')}
-    # Absolute path to the distro GCC: never resolve through $PATH, where the
-    # UniXNU CLT "cc" shim (a clang wrapper) sits ahead of /usr/bin.
-    _cc = next((p for p in ('/usr/bin/x86_64-linux-gnu-gcc', '/usr/bin/gcc',
-                            '/usr/bin/aarch64-linux-gnu-gcc') if Path(p).is_file()), None)
+                         'XNU_CLANG_DROP_FLAGS', 'XNU_TOOLCHAIN_BIN', 'CCC_OVERRIDE_OPTIONS',
+                         'CC', 'CXX', 'CFLAGS', 'CXXFLAGS', 'LDFLAGS',
+                         'GCC_EXEC_PREFIX', 'COMPILER_PATH', 'LIBRARY_PATH')}
+    _env['PATH'] = '/usr/bin:/bin'
+    # Resolve to the real distro GCC by absolute realpath; reject any candidate
+    # that is a symlink/wrapper into the UniXNU toolchain.
+    _cand = (['/usr/bin/aarch64-linux-gnu-gcc', '/usr/bin/x86_64-linux-gnu-gcc',
+              '/usr/bin/gcc', '/usr/bin/cc'] if _pf.machine() == 'aarch64' else
+             ['/usr/bin/x86_64-linux-gnu-gcc', '/usr/bin/aarch64-linux-gnu-gcc',
+              '/usr/bin/gcc', '/usr/bin/cc'])
+    _cc = None
+    for _p in _cand:
+        if Path(_p).is_file():
+            _rp = _os.path.realpath(_p)
+            if 'CommandLineTools' not in _rp and '/unixnu' not in _rp.lower():
+                _cc = _rp
+                break
     if _cc is None:
-        _cc = _sh.which('gcc') or _sh.which('cc') or '/usr/bin/cc'
+        _cc = '/usr/bin/cc'
     subprocess.run([_cc, '-std=c11', '-Wall', '-Wextra', '-shared', '-fPIC',
                     '-I', ROOT / 'include', '-I', args.openssl_prefix / 'include', ROOT / 'src/verified_root.c',
                     ROOT / 'tests/openssl_provider.c', '-lcrypto', '-o', library], check=True, env=_env)
