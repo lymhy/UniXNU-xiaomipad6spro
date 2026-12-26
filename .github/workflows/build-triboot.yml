@@ -199,8 +199,19 @@ jobs:
 
       - name: Build boot-triboot.img
         run: |
-          export USER_LLVM_BIN="$(dirname "$(readlink -f "$(command -v clang)")")"
-          test -x "$USER_LLVM_BIN/llvm-strip" || export USER_LLVM_BIN="$(dirname "$(readlink -f "$(command -v llvm-strip)")")"
+          # clang on PATH is now the UniXNU CLT shim and plain "llvm-strip" is
+          # not installed (only versioned names), so the old dirname fallback
+          # collapsed to "." and the Meson cross file got a bare "llvm-ar".
+          USER_LLVM_BIN=""
+          for d in /usr/lib/llvm-*/bin; do
+            if [ -x "$d/llvm-ar" ] && [ -x "$d/llvm-strip" ] && [ -x "$d/llvm-objcopy" ]; then
+              USER_LLVM_BIN="$d"
+              break
+            fi
+          done
+          test -n "$USER_LLVM_BIN" || { echo "::error::LLVM binutils not found"; exit 1; }
+          export USER_LLVM_BIN
+          echo "$USER_LLVM_BIN" >> "$GITHUB_PATH"
           echo "USER_LLVM_BIN=$USER_LLVM_BIN"
           ./sheng-build build all \
             --workdir "$WORKDIR" \
