@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
@@ -93,6 +94,34 @@ def render_meson_cross_file(*, darwin_cc: Path, darwin_cxx: Path, llvm_bin: Path
     ])
 
 
+def prepare_mesa_source(unixnu_core: Path, mesa_src: Path) -> None:
+    """Materialise the pinned Mesa tree for the zero-Xcode Linux build.
+
+    The macOS/core CLI prepares `.cache/mesa-work` via `build-boot-runtime.py`,
+    but the Linux `build all` flow never calls it. Replicate the core checkout
+    (mirror first, then the upstream repository) and apply the recorded patches.
+    """
+    pins = json.loads((unixnu_core / "scripts/data/adreno-compiler-inputs.json").read_text())
+    pin = pins["mesa"]
+    mesa_src.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q", str(mesa_src)], check=True)
+    fetched = False
+    for url in (pin.get("mirror"), pin.get("repository")):
+        if not url:
+            continue
+        result = subprocess.run(["git", "-C", str(mesa_src), "fetch", "--depth=1", url, pin["commit"]])
+        if result.returncode == 0:
+            fetched = True
+            break
+        print(f"== mesa: fetch from {url} failed, trying next source", flush=True)
+    if not fetched:
+        raise RepoError(f"Could not fetch pinned Mesa commit {pin['commit']}")
+    subprocess.run(["git", "-C", str(mesa_src), "checkout", "--detach", "FETCH_HEAD"], check=True)
+    for patch in pins["patches"]:
+        subprocess.run(["git", "-C", str(mesa_src), "apply", str(unixnu_core / patch)], check=True)
+    print(f"== mesa: prepared {pin['commit']} with {len(pins['patches'])} recorded patches at {mesa_src}", flush=True)
+
+
 def build_gpu_and_audio(
     *,
     unixnu_core: Path,
@@ -122,14 +151,18 @@ def build_gpu_and_audio(
 
     mesa_src = workdir / "mesa-work"
     mesa_bld = workdir / "mesa-build"
-    if not mesa_src.is_dir():
+    if not (mesa_src / "meson.build").is_file():
         # The core CLI prepares the pinned Mesa tree under UniXNU/.cache/mesa-work.
         core_dir = workdir / "src/UniXNU"
         for cand in sorted(core_dir.rglob("mesa-work")):
             if cand.is_dir() and (cand / "meson.build").is_file():
                 mesa_src = cand
                 break
-    if not mesa_src.is_dir():
+    if not (mesa_src / "meson.build").is_file():
+        # No Linux prepare step exists in the core CLI; build the pinned tree here.
+        mesa_src = workdir / "mesa-work"
+        prepare_mesa_source(unixnu_core, mesa_src)
+    if not (mesa_src / "meson.build").is_file():
         raise RepoError(f"Prepared Mesa Turnip source tree not found at {mesa_src}")
     subprocess.run([
         "meson", "setup", str(mesa_bld), str(mesa_src),
