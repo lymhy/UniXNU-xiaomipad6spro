@@ -102,9 +102,18 @@ jobs:
             sudo ln -sf "$(readlink -f "$LLD_BIN")" /usr/local/bin/ld64.lld
           fi
           ld64.lld --version | head -1
-          if ! command -v llvm-as >/dev/null 2>&1; then
-            sudo ln -sf /usr/lib/llvm-18/bin/llvm-as /usr/local/bin/llvm-as
-          fi
+          # AIR fixtures use quoted attribute strings ("air-buffer-no-alias"),
+          # which Ubuntu's llvm-as 18 cannot parse. Install LLVM 21's llvm-as
+          # directly from apt.llvm.org (no extra apt repo/signing needed).
+          LLVM21_BASE="https://apt.llvm.org/noble"
+          curl -fsSL "$LLVM21_BASE/dists/llvm-toolchain-noble-21/main/binary-arm64/Packages" -o /tmp/llvm21.Packages
+          mkdir -p /tmp/llvm21
+          for p in llvm-21 llvm-21-runtime llvm-21-linker-tools libllvm21; do
+            REL="$(python3 -c 'import sys; d=open("/tmp/llvm21.Packages").read(); b=[x for x in d.split("\n\n") if ("Package: "+sys.argv[1]+"\n") in x][0]; print([l.split(": ",1)[1] for l in b.splitlines() if l.startswith("Filename: ")][0])' "$p")"
+            curl -fsSL "$LLVM21_BASE/$REL" -o "/tmp/llvm21/$(basename "$REL")"
+          done
+          sudo apt-get install -y /tmp/llvm21/*.deb
+          sudo ln -sf /usr/lib/llvm-21/bin/llvm-as /usr/local/bin/llvm-as
           llvm-as --version | head -1
 
       - name: Install blacktop/ipsw >= 3.1.500
