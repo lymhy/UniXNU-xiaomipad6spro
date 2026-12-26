@@ -245,6 +245,14 @@ def cmd_fetch(args: argparse.Namespace) -> int:
         if not (dst / ".git").exists():
             subprocess.run(["git", "clone", "--recurse-submodules", url, str(dst)], check=True)
         subprocess.run(["git", "-C", str(dst), "fetch", "--all", "--tags"], check=True)
+        # GitHub keeps pinned commits reachable only by explicit SHA after an
+        # upstream history rewrite; fetch the object when it is missing.
+        probe = subprocess.run(
+            ["git", "-C", str(dst), "cat-file", "-e", f"{commit}^{{commit}}"],
+            capture_output=True,
+        )
+        if probe.returncode != 0:
+            subprocess.run(["git", "-C", str(dst), "fetch", "origin", commit], check=True)
         subprocess.run(["git", "-C", str(dst), "checkout", commit], check=True)
         subprocess.run(["git", "-C", str(dst), "submodule", "update", "--init", "--recursive"], check=True)
     return 0
