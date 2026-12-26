@@ -367,6 +367,20 @@ static inline void *ptrauth_sign_unauthenticated(void *p, ptrauth_key k,
         "-c", str(unixnu_core / "drivers/AdrenoMetal/bridge/RustPacBoundary.c"), "-o", str(pac_o),
     ], check=True)
 
+    # AdrenoPM4.c lives in the UniXNU/AdrenoPM4 submodule and must be compiled
+    # as a separate arm64e object before linking NativeAdrenoMetal (upstream
+    # scripts/build-adreno-metal-plugin.py does the same).
+    pm4_o = out_dir / "AdrenoPM4.o"
+    subprocess.run([
+        str(darwin_cc), "-O2", "-g", "-Wall", "-Wextra", "-Werror", "-fstack-protector-strong", "-std=c11",
+        "-c", str(unixnu_core / "kits/AdrenoPM4/AdrenoPM4.c"), "-o", str(pm4_o),
+    ], check=True)
+
+    # abort_reporter.mm is not part of the pinned UniXNU/AdrenoMetal submodule;
+    # carry the BSD-2-Clause-Patent reporter from the pinned sheng Linux build
+    # reference so the bundle gets console diagnostics for desktop crashes.
+    abort_reporter = REPO_ROOT / "tooling/linux/abort_reporter.mm"
+
     metal_unstripped = out_dir / "NativeAdrenoMetal.unstripped"
     metal_map = out_dir / "NativeAdrenoMetal.map"
     subprocess.run([
@@ -377,8 +391,8 @@ static inline void *ptrauth_sign_unauthenticated(void *p, ptrauth_key k,
         "-x", "objective-c++",
         str(unixnu_core / "drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm"),
         str(unixnu_core / "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm"),
-        str(unixnu_core / "drivers/AdrenoMetal/abort_reporter.mm"),
-        "-x", "none", str(out_dir / "AdrenoPM4.o"), str(pac_a), str(pac_o),
+        str(abort_reporter),
+        "-x", "none", str(pm4_o), str(pac_a), str(pac_o),
         f"-Wl,-map,{metal_map}", "-Wl,-dead_strip",
         "-lobjc", "-framework", "Foundation", "-framework", "Metal", "-framework", "IOSurface",
         "-F", str(macos_sdk / "System/Library/PrivateFrameworks"), "-framework", "IOGPU", "-framework", "IOKit",
