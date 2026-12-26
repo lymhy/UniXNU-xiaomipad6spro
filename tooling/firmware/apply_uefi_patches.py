@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+import re
 import shutil
 import sys
 
@@ -291,13 +292,18 @@ def apply_uefi_patches(unixnu_core: Path, uefi_sheng: Path, resolved: dict) -> N
                 "sheng.dsc ShengCoverKeyboardDxe",
             )
         if fw["silent_dxe"]:
-            _replace_once_idempotent(
-                dsc,
-                "  gSiliciumPkgTokenSpaceGuid.PcdFrameBufferDelay|0",
-                "  gSiliciumPkgTokenSpaceGuid.PcdFrameBufferDelay|0\n\n"
-                "  gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|0x00000000",
-                "sheng.dsc silent DXE",
-            )
+            silence_line = "  gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|0x00000000"
+            dsc_text = dsc.read_text(encoding="utf-8")
+            if silence_line not in dsc_text:
+                # Older sheng.dsc had PcdFrameBufferDelay|0; pinned uefi-sheng
+                # 66421cb uses |30000. Anchor on the PCD name, not its value.
+                match = re.search(r"^  gSiliciumPkgTokenSpaceGuid\.PcdFrameBufferDelay\|[^\n]*$", dsc_text, re.M)
+                if match:
+                    dsc_text = dsc_text[: match.end()] + "\n" + silence_line + dsc_text[match.end() :]
+                    write_text_lf(dsc, dsc_text)
+                    print("NOTE: sheng.dsc silent DXE PCD appended after PcdFrameBufferDelay")
+                else:
+                    print("NOTE: sheng.dsc has no PcdFrameBufferDelay anchor; skipping silent DXE PCD")
 
     if dxe_inc.is_file():
         _replace_once_idempotent(
