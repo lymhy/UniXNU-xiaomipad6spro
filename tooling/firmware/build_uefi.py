@@ -117,6 +117,11 @@ def build_uefi(
     ctx.logs.mkdir(parents=True, exist_ok=True)
     ctx.work.mkdir(parents=True, exist_ok=True)
     modules = feeds.resolve(ctx)
+    # board.toml [firmware].packages expands {tree}/package and
+    # {tree}/drivers/DarwinBoot. Context.tree defaults to the staging output
+    # tree (out/.../tree), which is never populated on Linux; point it at the
+    # actual UniXNU core checkout so EDK II's PACKAGES_PATH resolves.
+    ctx.tree = unixnu_core
     if resolved["firmware"]["disable_boot_guard"]:
         ctx.board.setdefault("firmware", {}).setdefault("defines", {})["ENABLE_SECUREBOOT"] = "0"
         ctx.board["firmware"]["defines"]["SHENG_BOOT_GUARD"] = "0"
