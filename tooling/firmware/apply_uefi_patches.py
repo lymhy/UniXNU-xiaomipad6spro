@@ -244,12 +244,20 @@ def apply_uefi_patches(unixnu_core: Path, uefi_sheng: Path, resolved: dict) -> N
                 HAS_BOOT_ARG_HELPER + "STATIC\nEFI_STATUS\nEFIAPI\nBoot (",
                 "DarwinBoot HasBootArgToken",
             )
-        _replace_once_idempotent(
-            darwinboot_c,
-            '  Verbose = (AsciiStrStr (CommandLine, "-v") != NULL) || (AsciiStrStr (CommandLine, "vc-text=1") != NULL);',
-            '  Verbose = HasBootArgToken (CommandLine, "-v") || HasBootArgToken (CommandLine, "vc-text=1");',
-            "DarwinBoot Verbose token check",
-        )
+        # Older DarwinBoot.c derives Verbose with AsciiStrStr; newer pinned
+        # submodules (e.g. 28bf7ae) moved to DarwinBootArgDisabled and have no
+        # Verbose assignment at all. Only patch when the legacy line is present.
+        verbose_old = '  Verbose = (AsciiStrStr (CommandLine, "-v") != NULL) || (AsciiStrStr (CommandLine, "vc-text=1") != NULL);'
+        verbose_new = '  Verbose = HasBootArgToken (CommandLine, "-v") || HasBootArgToken (CommandLine, "vc-text=1");'
+        if verbose_old in db or verbose_new in db:
+            _replace_once_idempotent(
+                darwinboot_c,
+                verbose_old,
+                verbose_new,
+                "DarwinBoot Verbose token check",
+            )
+        else:
+            print(f"NOTE: {darwinboot_c.name} has no legacy Verbose line; skipping token check patch")
 
     # 2. Export open-source DXE drivers from this repository into uefi-sheng
     drivers_dst = uefi_sheng / "Platforms/Xiaomi/shengPkg/Drivers"
