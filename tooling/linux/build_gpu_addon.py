@@ -64,6 +64,76 @@ def unpack_ngpuadd2(blob: bytes) -> list[tuple[str, int, bytes]]:
     return out
 
 
+def self_bind_weak_imports_classic(path: Path) -> int:
+    """Linux counterpart of core's ``macho-self-bind-weak-imports.py``.
+
+    ld64.lld 18 cannot emit ``LC_DYLD_CHAINED_FIXUPS`` for the arm64e target, so
+    Mesa's weak flat-namespace entry points end up in the classic
+    ``LC_DYLD_INFO`` weak-bind opcode stream instead. Rewrite every dylib
+    ordinal in that stream to SELF (0), matching what the core script does for
+    chained fixups: dyld then reads our own export trie, finds none of them and
+    leaves each import NULL without a flat-namespace scan of every loaded image.
+    """
+    data = bytearray(path.read_bytes())
+    if struct.unpack_from('<I', data, 0)[0] != 0xfeedfacf:
+        raise RepoError(f"{path}: not a thin 64-bit Mach-O image")
+    ncmds, _sizeofcmds = struct.unpack_from('<II', data, 16)
+    at = 32
+    weak_off = weak_size = 0
+    for _ in range(ncmds):
+        cmd, cmdsize = struct.unpack_from('<II', data, at)
+        if cmd in (0x22, 0x80000022):  # LC_DYLD_INFO / LC_DYLD_INFO_ONLY
+            weak_off, weak_size = struct.unpack_from('<II', data, at + 24)
+        at += cmdsize
+    if not weak_off or not weak_size:
+        return 0
+
+    def uleb_end(i: int) -> int:
+        while i < weak_off + weak_size and data[i] & 0x80:
+            i += 1
+        return i + 1
+
+    end = weak_off + weak_size
+    i = weak_off
+    changed = 0
+    while i < end:
+        op = data[i]
+        opcode, imm = op & 0xF0, op & 0x0F
+        i += 1
+        if opcode == 0x00:  # DONE
+            break
+        if opcode == 0x10:  # SET_DYLIB_ORDINAL_IMM
+            if imm:
+                data[i - 1] = 0x10
+                changed += 1
+        elif opcode == 0x20:  # SET_DYLIB_ORDINAL_ULEB
+            j = uleb_end(i)
+            if any(data[i:j]):
+                if j - i != 1:
+                    raise RepoError(f"{path}: multi-byte weak-bind dylib ordinal is unsupported")
+                data[i] = 0  # ordinal 0 == SELF
+                changed += 1
+            i = j
+        elif opcode == 0x30:  # SET_DYLIB_SPECIAL_IMM (flat / weak lookup / main executable)
+            if imm:
+                data[i - 1] = 0x30
+                changed += 1
+        elif opcode == 0x40:  # SET_SYMBOL_TRAILING_FLAGS_IMM
+            while i < end and data[i]:
+                i += 1
+            i += 1
+        elif opcode in (0x60, 0x70, 0x80, 0xA0):  # one SLEB/ULEB operand
+            i = uleb_end(i)
+        elif opcode == 0xC0:  # DO_BIND_ULEB_TIMES_SKIPPING_ULEB
+            i = uleb_end(i)
+            i = uleb_end(i)
+        elif opcode == 0xD0 and imm == 0:  # THREADED SET_BIND_ORDINAL_TABLE_SIZE_ULEB
+            i = uleb_end(i)
+        # 0x50 SET_TYPE_IMM, 0x90 DO_BIND, 0xB0 DO_BIND_ADD_ADDR_IMM_SCALED: no operand
+    path.write_bytes(data)
+    return changed
+
+
 def render_meson_cross_file(*, darwin_cc: Path, darwin_cxx: Path, llvm_bin: Path, macos_sdk: Path) -> str:
     return "\n".join([
         "[binaries]",
@@ -181,7 +251,16 @@ def build_gpu_and_audio(
     turnip_dylib = out_dir / "libvulkan_freedreno.dylib"
     shutil.copyfile(mesa_bld / "src/freedreno/vulkan/libvulkan_freedreno.dylib", turnip_dylib)
     subprocess.run([str(llvm_bin / "llvm-strip"), "-x", str(turnip_dylib)], check=True)
-    subprocess.run([sys.executable, str(unixnu_core / "scripts/macho-self-bind-weak-imports.py"), str(turnip_dylib)], check=True)
+    bind = subprocess.run([sys.executable, str(unixnu_core / "scripts/macho-self-bind-weak-imports.py"), str(turnip_dylib)],
+                          capture_output=True, text=True)
+    if bind.returncode != 0:
+        detail = bind.stdout + bind.stderr
+        if "no chained fixups" not in detail:
+            raise RepoError(f"macho-self-bind-weak-imports.py failed: {detail.strip()}")
+        # ld64.lld on arm64e emits classic dyld opcodes rather than chained
+        # fixups; handle the weak-bind stream ourselves (see helper docstring).
+        n_bound = self_bind_weak_imports_classic(turnip_dylib)
+        print(f"== mesa: bound {n_bound} classic weak flat-namespace imports to the image")
     signed_turnip, vulkan_cdhash = sign_macho_4k(turnip_dylib.read_bytes(), "org.blu-sharky.turnip")
     turnip_dylib.write_bytes(signed_turnip)
 
