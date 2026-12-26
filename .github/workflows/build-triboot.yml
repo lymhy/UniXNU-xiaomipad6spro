@@ -203,7 +203,7 @@ jobs:
           # not installed (only versioned names), so the old dirname fallback
           # collapsed to "." and the Meson cross file got a bare "llvm-ar".
           USER_LLVM_BIN=""
-          for d in /usr/lib/llvm-*/bin; do
+          for d in /usr/lib/llvm-18/bin /usr/lib/llvm-*/bin; do
             if [ -x "$d/llvm-ar" ] && [ -x "$d/llvm-strip" ] && [ -x "$d/llvm-objcopy" ]; then
               USER_LLVM_BIN="$d"
               break
@@ -213,6 +213,11 @@ jobs:
           export USER_LLVM_BIN
           echo "$USER_LLVM_BIN" >> "$GITHUB_PATH"
           echo "USER_LLVM_BIN=$USER_LLVM_BIN"
+          # darwin-cc/darwin-cxx wrappers default to $WORKDIR/sdk/MacOSX.sdk;
+          # without this they pass -nostdinc++ with a nonexistent -isystem and
+          # Mesa's C++ sources cannot find <thread> from the SDK's libc++.
+          export MACOS_SDK="$PWD/inputs/MacOSX.sdk"
+          echo "MACOS_SDK=$MACOS_SDK"
           ./sheng-build build all \
             --workdir "$WORKDIR" \
             --macos-sdk "$PWD/inputs/MacOSX.sdk" \
