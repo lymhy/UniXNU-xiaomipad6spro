@@ -82,7 +82,7 @@ jobs:
             build-essential git python3 python3-pip python3-mako curl wget jq cmake pkg-config libssl-dev \
             mtools device-tree-compiler zstd ninja-build meson p7zip-full \
             glslang-tools glslang-dev spirv-tools glslc \
-            gcc-aarch64-linux-gnu clang lld liblzma-dev libxml2-dev \
+            gcc-aarch64-linux-gnu clang lld llvm liblzma-dev libxml2-dev \
             libncurses-dev libsqlite3-dev uuid-dev bc flex bison
           # Ubuntu 24.04 apt ships Meson 1.3.2; pinned Mesa requires >= 1.4.0.
           # /usr/local/bin precedes /usr/bin, so this shadows the apt meson.
@@ -230,6 +230,15 @@ jobs:
           export USER_LLVM_BIN
           echo "$USER_LLVM_BIN" >> "$GITHUB_PATH"
           echo "USER_LLVM_BIN=$USER_LLVM_BIN"
+          # EDK II CLANGPDB needs a matching clang / lld-link / llvm-lib / llvm-rc
+          # set; core's clang_bin() assumes Homebrew's llvm-lib on PATH. Point
+          # CLANG_BIN directly at the apt LLVM 18 dir so validate_clang_bin()
+          # accepts it without searching for Homebrew.
+          for t in clang lld-link llvm-lib llvm-rc; do
+            test -x "$USER_LLVM_BIN/$t" || { echo "::error::CLANGPDB tool missing: $USER_LLVM_BIN/$t"; exit 1; }
+          done
+          export CLANG_BIN="$USER_LLVM_BIN/"
+          echo "CLANG_BIN=$CLANG_BIN"
           # darwin-cc/darwin-cxx wrappers default to $WORKDIR/sdk/MacOSX.sdk;
           # without this they pass -nostdinc++ with a nonexistent -isystem and
           # Mesa's C++ sources cannot find <thread> from the SDK's libc++.
