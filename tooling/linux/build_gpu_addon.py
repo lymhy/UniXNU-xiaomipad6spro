@@ -123,6 +123,13 @@ def build_gpu_and_audio(
     mesa_src = workdir / "mesa-work"
     mesa_bld = workdir / "mesa-build"
     if not mesa_src.is_dir():
+        # The core CLI prepares the pinned Mesa tree under UniXNU/.cache/mesa-work.
+        core_dir = workdir / "src/UniXNU"
+        for cand in sorted(core_dir.rglob("mesa-work")):
+            if cand.is_dir() and (cand / "meson.build").is_file():
+                mesa_src = cand
+                break
+    if not mesa_src.is_dir():
         raise RepoError(f"Prepared Mesa Turnip source tree not found at {mesa_src}")
     subprocess.run([
         "meson", "setup", str(mesa_bld), str(mesa_src),
