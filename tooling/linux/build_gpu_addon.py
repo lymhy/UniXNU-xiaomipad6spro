@@ -300,7 +300,10 @@ def build_gpu_and_audio(
     #    must use our darwin-cc wrapper and LLVM binutils.
     # cc-rs prefers target-qualified variables over plain CC, so scope each
     # compiler by triple instead of overriding global CC.
-    env["PATH"] = "/usr/bin:/bin:" + env.get("PATH", "")
+    # /usr/local/bin first: apt's `llvm` package adds /usr/bin/llvm-as (LLVM 18),
+    # which cannot parse the AIR quoted attributes in the metal2vulkan fixtures.
+    # /usr/local/bin/llvm-as is the LLVM 21 symlink installed by the workflow.
+    env["PATH"] = "/usr/local/bin:/usr/bin:/bin:" + env.get("PATH", "")
     env["CC_aarch64_unknown_linux_gnu"] = "/usr/bin/gcc"
     env["CXX_aarch64_unknown_linux_gnu"] = "/usr/bin/g++"
     env["CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER"] = "/usr/bin/gcc"
