@@ -40,8 +40,13 @@ if _pf.system() == 'Linux':
     # this host-only verifier build; use the system compiler with a clean env.
     _env = {k: v for k, v in _os.environ.items()
             if k not in ('CROSS_CLANG', 'DARWIN_TRIPLE', 'CROSS_EXTRA_FLAGS',
-                         'XNU_CLANG_DROP_FLAGS', 'XNU_TOOLCHAIN_BIN')}
-    _cc = _sh.which('gcc') or _sh.which('cc') or '/usr/bin/cc'
+                         'XNU_CLANG_DROP_FLAGS', 'XNU_TOOLCHAIN_BIN', 'CCC_OVERRIDE_OPTIONS')}
+    # Absolute path to the distro GCC: never resolve through $PATH, where the
+    # UniXNU CLT "cc" shim (a clang wrapper) sits ahead of /usr/bin.
+    _cc = next((p for p in ('/usr/bin/x86_64-linux-gnu-gcc', '/usr/bin/gcc',
+                            '/usr/bin/aarch64-linux-gnu-gcc') if Path(p).is_file()), None)
+    if _cc is None:
+        _cc = _sh.which('gcc') or _sh.which('cc') or '/usr/bin/cc'
     subprocess.run([_cc, '-std=c11', '-Wall', '-Wextra', '-shared', '-fPIC',
                     '-I', ROOT / 'include', '-I', args.openssl_prefix / 'include', ROOT / 'src/verified_root.c',
                     ROOT / 'tests/openssl_provider.c', '-lcrypto', '-o', library], check=True, env=_env)
@@ -49,6 +54,23 @@ else:
     subprocess.run(['xcrun', 'clang', '-std=c11', '-Wall', '-Wextra', '-Werror', '-dynamiclib',
                     '-I', ROOT / 'include', '-I', args.openssl_prefix / 'include', ROOT / 'src/verified_root.c',
                     ROOT / 'tests/openssl_provider.c', '-L', args.openssl_prefix / 'lib', '-lcrypto', '-o', library], check=True)"""
+
+OLD_VERIFIED_ROOT_ARM64 = """sdk = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
+subprocess.run(['xcrun', 'clang', '-target', 'arm64-apple-ios17.0', '-isysroot', sdk,
+                '-std=c11', '-ffreestanding', '-Wall', '-Wextra', '-Werror', '-I', ROOT / 'include',
+                '-c', ROOT / 'src/verified_root.c', '-o', out / 'verified-root-arm64.o'], check=True)"""
+
+NEW_VERIFIED_ROOT_ARM64 = """if _pf.system() == 'Linux':
+    # The iOS cross compile is only a compile smoke test (the .o is never
+    # loaded); use the same host gcc so no xcrun/CLT shim is involved.
+    subprocess.run([_cc, '-std=c11', '-ffreestanding', '-Wall', '-Wextra',
+                    '-I', ROOT / 'include', '-c', ROOT / 'src/verified_root.c',
+                    '-o', out / 'verified-root-arm64.o'], check=True, env=_env)
+else:
+    sdk = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
+    subprocess.run(['xcrun', 'clang', '-target', 'arm64-apple-ios17.0', '-isysroot', sdk,
+                    '-std=c11', '-ffreestanding', '-Wall', '-Wextra', '-Werror', '-I', ROOT / 'include',
+                    '-c', ROOT / 'src/verified_root.c', '-o', out / 'verified-root-arm64.o'], check=True)"""
 
 
 def patch_unixnu_core(core: Path) -> None:
@@ -66,7 +88,10 @@ def patch_unixnu_core(core: Path) -> None:
         if "import platform as _pf, os as _os" not in c and "_pf.system() == 'Linux'" not in c:
             if OLD_VERIFIED_ROOT not in c:
                 raise RepoError(f"Unexpected VerifiedRoot check.py format at {chk_py}")
-            write_text_lf(chk_py, c.replace(OLD_VERIFIED_ROOT, NEW_VERIFIED_ROOT, 1))
+            c = c.replace(OLD_VERIFIED_ROOT, NEW_VERIFIED_ROOT, 1)
+            if OLD_VERIFIED_ROOT_ARM64 in c:
+                c = c.replace(OLD_VERIFIED_ROOT_ARM64, NEW_VERIFIED_ROOT_ARM64, 1)
+            write_text_lf(chk_py, c)
 
     # 12/16 GiB RAM window ceiling (up to 13 GiB DarwinBoot limit)
     for rel_p, old_s, new_s in (
