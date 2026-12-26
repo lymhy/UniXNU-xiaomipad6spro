@@ -34,8 +34,10 @@ echo "==> [3/4] Installing TianoCompress (if missing)..."
 if [ ! -x "$WORKDIR/bin/TianoCompress" ] && ! command -v TianoCompress >/dev/null 2>&1; then
   # edk2 main dropped the TianoCompress BaseTools target; pin to a tag that still builds it.
   git clone --depth 1 --branch edk2-stable202411 https://github.com/tianocore/edk2.git "$WORKDIR/tools/edk2-tiano"
-  make -C "$WORKDIR/tools/edk2-tiano/BaseTools/Source/C" -j "$JOBS"
-  cp "$WORKDIR/tools/edk2-tiano/BaseTools/Source/C/bin/TianoCompress" "$WORKDIR/bin/TianoCompress"
+  # Build ONLY TianoCompress: the full BaseTools C build also compiles
+  # BrotliCompress, whose brotli submodule is absent from a shallow clone.
+  make -C "$WORKDIR/tools/edk2-tiano/BaseTools/Source/C" -j "$JOBS" Common TianoCompress
+  cp -L "$WORKDIR/tools/edk2-tiano/BaseTools/Source/C/bin/TianoCompress" "$WORKDIR/bin/TianoCompress"
 fi
 
 echo "==> [4/4] Generating userspace lld-24 darwin-cc/darwin-cxx wrappers..."
