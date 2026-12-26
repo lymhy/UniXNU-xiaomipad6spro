@@ -32,7 +32,8 @@ fi
 
 echo "==> [3/4] Installing TianoCompress (if missing)..."
 if [ ! -x "$WORKDIR/bin/TianoCompress" ] && ! command -v TianoCompress >/dev/null 2>&1; then
-  git clone --depth 1 https://github.com/tianocore/edk2.git "$WORKDIR/tools/edk2-tiano"
+  # edk2 main dropped the TianoCompress BaseTools target; pin to a tag that still builds it.
+  git clone --depth 1 --branch edk2-stable202411 https://github.com/tianocore/edk2.git "$WORKDIR/tools/edk2-tiano"
   make -C "$WORKDIR/tools/edk2-tiano/BaseTools/Source/C" -j "$JOBS"
   cp "$WORKDIR/tools/edk2-tiano/BaseTools/Source/C/bin/TianoCompress" "$WORKDIR/bin/TianoCompress"
 fi
