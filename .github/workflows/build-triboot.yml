@@ -86,7 +86,7 @@ jobs:
             build-essential git python3 python3-pip python3-mako curl wget jq cmake pkg-config libssl-dev \
             mtools device-tree-compiler zstd ninja-build meson p7zip-full \
             glslang-tools glslang-dev spirv-tools glslc \
-            gcc-aarch64-linux-gnu clang lld llvm qemu-user-static liblzma-dev libxml2-dev \
+            gcc-aarch64-linux-gnu clang lld llvm qemu-user-static libc6-amd64-cross liblzma-dev libxml2-dev \
             libncurses-dev libsqlite3-dev uuid-dev bc flex bison
           # Ubuntu 24.04 apt ships Meson 1.3.2; pinned Mesa requires >= 1.4.0.
           # /usr/local/bin precedes /usr/bin, so this shadows the apt meson.
@@ -263,7 +263,7 @@ jobs:
           UNIXNU_DEVICE: ${{ github.workspace }}/../work/src/UniXNU-sheng
 
       - name: Save sheng UEFI binary inputs
-        if: always() && steps.import-uefi-binaries.outputs.ready == 'true' && steps.import-uefi-binaries.outputs.built == 'true'
+        if: always()
         uses: actions/cache/save@v4
         with:
           path: |

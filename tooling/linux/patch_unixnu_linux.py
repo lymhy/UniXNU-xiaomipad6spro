@@ -190,7 +190,11 @@ def patch_import_sheng_uefi_for_linux(device_dir: Path) -> None:
         "    if _platform.machine() not in ('x86_64', 'AMD64'):\n"
         "        _qemu = _shutil.which('qemu-x86_64-static')\n"
         "        if _qemu:\n"
-        "            _cmd = [_qemu] + _cmd\n"
+        "            from pathlib import Path as _Path\n"
+        "            _prefix = [_qemu]\n"
+        "            if _Path('/usr/x86_64-linux-gnu/lib64/ld-linux-x86-64.so.2').is_file():\n"
+        "                _prefix += ['-L', '/usr/x86_64-linux-gnu']\n"
+        "            _cmd = _prefix + _cmd\n"
         "    subprocess.run(_cmd, check=True)"
     )
     if old_run in s:
