@@ -87,7 +87,29 @@ else:
                     '-c', ROOT / 'src/verified_root.c', '-o', out / 'verified-root-arm64.o'], check=True)"""
 
 
+OLD_BASETOOLS_MAKE = """        run(['make', '-C', tools / 'Source/C', f'-j{ctx.jobs}'], log_file=ctx.logs / 'basetools.log')"""
+
+NEW_BASETOOLS_MAKE = """        # BaseTools are host-only GNU tools. The UniXNU CLT clang shim on PATH
+        # (and CROSS_CLANG/CC overrides) must not hijack their compilation.
+        _bt_env = {k: v for k, v in os.environ.items() if k not in (
+            'CROSS_CLANG', 'DARWIN_TRIPLE', 'CROSS_EXTRA_FLAGS', 'XNU_CLANG_DROP_FLAGS',
+            'XNU_TOOLCHAIN_BIN', 'CCC_OVERRIDE_OPTIONS', 'CC', 'CXX', 'CFLAGS', 'CXXFLAGS',
+            'LDFLAGS', 'GCC_EXEC_PREFIX', 'COMPILER_PATH', 'LIBRARY_PATH')}
+        _bt_env['PATH'] = '/usr/bin:/bin'
+        _bt_env['CC'] = '/usr/bin/gcc'
+        _bt_env['CXX'] = '/usr/bin/g++'
+        run(['make', '-C', tools / 'Source/C', f'-j{ctx.jobs}'], env=_bt_env, log_file=ctx.logs / 'basetools.log')"""
+
+
 def patch_unixnu_core(core: Path) -> None:
+    fw_py = core / "scripts/unixnu/firmware.py"
+    if fw_py.is_file():
+        s = fw_py.read_text(encoding="utf-8")
+        if NEW_BASETOOLS_MAKE not in s:
+            if OLD_BASETOOLS_MAKE not in s:
+                raise RepoError(f"Unexpected scripts/unixnu/firmware.py format at {fw_py}")
+            write_text_lf(fw_py, s.replace(OLD_BASETOOLS_MAKE, NEW_BASETOOLS_MAKE, 1))
+
     ipsw_py = core / "scripts/unixnu/ipsw.py"
     if ipsw_py.is_file():
         s = ipsw_py.read_text(encoding="utf-8")
