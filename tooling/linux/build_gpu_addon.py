@@ -324,10 +324,47 @@ def build_gpu_and_audio(
         str(bridge_a), str(pac_a),
     ], check=True)
 
+    # RustPacBoundary.c needs <ptrauth.h> (ptrauth_strip / ptrauth_sign_unauthenticated).
+    # Neither the macOS 26.1 SDK (only Kernel.framework's ptrauth.h) nor clang 18's
+    # builtin headers provide it, and LLVM 18 has no ptrauth builtins so upstream's
+    # header would silently compile PAC to no-ops on arm64e. Provide a minimal
+    # header that emits the real xpaci / pacia instructions via inline asm
+    # (LLVM 18's AArch64 assembler supports both under HasPAuth/arm64e).
+    pac_compat = out_dir / "compat"
+    pac_compat.mkdir(parents=True, exist_ok=True)
+    write_text_lf(pac_compat / "ptrauth.h", """#ifndef __PTRAUTH_COMPAT_H
+#define __PTRAUTH_COMPAT_H
+typedef enum {
+  ptrauth_key_asia = 0, ptrauth_key_asib = 1,
+  ptrauth_key_asda = 2, ptrauth_key_asdb = 3,
+  ptrauth_key_process_independent_code = ptrauth_key_asia,
+  ptrauth_key_process_dependent_code = ptrauth_key_asib,
+  ptrauth_key_process_independent_data = ptrauth_key_asda,
+  ptrauth_key_process_dependent_data = ptrauth_key_asdb,
+  ptrauth_key_function_pointer = ptrauth_key_process_independent_code,
+  ptrauth_key_cxx_vtable_pointer = ptrauth_key_process_independent_data,
+} ptrauth_key;
+typedef __UINTPTR_TYPE__ ptrauth_extra_data_t;
+static inline void *ptrauth_strip(void *p, ptrauth_key k) {
+  (void)k;
+  void *out;
+  __asm__ volatile("xpaci %0" : "=r"(out) : "0"(p));
+  return out;
+}
+static inline void *ptrauth_sign_unauthenticated(void *p, ptrauth_key k,
+                                                 ptrauth_extra_data_t d) {
+  (void)k;
+  void *out;
+  __asm__ volatile("pacia %0, %1" : "=r"(out) : "0"(p), "r"(d));
+  return out;
+}
+#endif
+""")
     pac_o = out_dir / "RustPacBoundary.o"
     subprocess.run([
         str(darwin_cc), "-O2", "-g", "-Wall", "-Wextra", "-Werror", "-fstack-protector-strong", "-std=c11",
-        "-I", str(mesa_src / "include"), "-c", str(unixnu_core / "drivers/AdrenoMetal/bridge/RustPacBoundary.c"), "-o", str(pac_o),
+        "-I", str(pac_compat), "-I", str(mesa_src / "include"),
+        "-c", str(unixnu_core / "drivers/AdrenoMetal/bridge/RustPacBoundary.c"), "-o", str(pac_o),
     ], check=True)
 
     metal_unstripped = out_dir / "NativeAdrenoMetal.unstripped"
