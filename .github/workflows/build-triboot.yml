@@ -47,6 +47,10 @@ on:
         type: choice
         options: ["ubuntu-24.04-arm", "ubuntu-24.04"]
         default: "ubuntu-24.04-arm"
+      skip_gpu_addon:
+        description: "Debug fast path: reuse cached gpu-out and skip Mesa/Rust/Metal rebuild"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -211,6 +215,14 @@ jobs:
           echo "${{ github.workspace }}/../work/toolchain/bin" >> "$GITHUB_PATH"
           echo "${{ github.workspace }}/../work/toolchain/CommandLineTools/usr/bin" >> "$GITHUB_PATH"
 
+      - name: Restore GPU addon cache
+        id: cache-gpu
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.workspace }}/work/gpu-out
+          key: unixnu-gpu-out-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pins.toml', 'tooling/linux/build_gpu_addon.py', 'tooling/linux/abort_reporter.mm', 'tooling/linux/setup_toolchain.sh') }}-${{ github.run_id }}
+          restore-keys: unixnu-gpu-out-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pins.toml', 'tooling/linux/build_gpu_addon.py', 'tooling/linux/abort_reporter.mm', 'tooling/linux/setup_toolchain.sh') }}-
+
       - name: Host doctor
         run: ./sheng-build doctor --macos-sdk inputs/MacOSX.sdk --scratch-data ./scratch-data.img
 
@@ -248,12 +260,36 @@ jobs:
           # cross-linker, not the Ubuntu host cc.
           export CARGO_TARGET_ARM64E_APPLE_DARWIN_LINKER="$WORKDIR/bin/darwin-cc"
           echo "CARGO_TARGET_ARM64E_APPLE_DARWIN_LINKER=$CARGO_TARGET_ARM64E_APPLE_DARWIN_LINKER"
-          ./sheng-build build all \
+          SKIP_GPU=""
+          if [ "${{ inputs.skip_gpu_addon }}" = "true" ]; then
+            for f in NativeAdrenoMetal libvulkan_freedreno.dylib ShengAudio; do
+              test -s "$WORKDIR/gpu-out/$f" || { echo "::error::skip_gpu_addon=true needs a cached gpu-out ($f missing); run once with skip_gpu_addon=false"; exit 1; }
+            done
+            SKIP_GPU="--skip-gpu"
+          fi
+          ./sheng-build build all $SKIP_GPU \
             --workdir "$WORKDIR" \
             --macos-sdk "$PWD/inputs/MacOSX.sdk" \
             --data-ramdisk "$PWD/scratch-data.img" \
             --stock-boot "$PWD/inputs/stock-boot_a.img" \
             -o out/boot-triboot.img
+
+      - name: Check GPU addon artifacts
+        id: gpu-artifacts
+        if: always()
+        run: |
+          if [ -s "$WORKDIR/gpu-out/NativeAdrenoMetal" ] && [ -s "$WORKDIR/gpu-out/libvulkan_freedreno.dylib" ] && [ -s "$WORKDIR/gpu-out/ShengAudio" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Save GPU addon cache
+        if: always() && steps.gpu-artifacts.outputs.ready == 'true' && inputs.skip_gpu_addon != true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.workspace }}/work/gpu-out
+          key: unixnu-gpu-out-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pins.toml', 'tooling/linux/build_gpu_addon.py', 'tooling/linux/abort_reporter.mm', 'tooling/linux/setup_toolchain.sh') }}-${{ github.run_id }}
 
       - name: Stage ESP tree
         run: |

@@ -284,17 +284,24 @@ def cmd_build(args: argparse.Namespace) -> int:
         build_rootfs(unixnu_core=core, device_dir=dev, config_path=args.config, dry_run=args.dry_run)
 
     if target in ("gpu", "all"):
-        from tooling.linux.build_gpu_addon import build_gpu_and_audio
+        if args.skip_gpu:
+            required = ("NativeAdrenoMetal", "libvulkan_freedreno.dylib", "ShengAudio")
+            missing = [name for name in required if not (work / "gpu-out" / name).is_file()]
+            if missing:
+                raise SystemExit(f"--skip-gpu requires cached gpu-out artifacts, missing: {', '.join(missing)}")
+            print(f"SKIP: gpu addon (reusing cached {work / 'gpu-out'})")
+        else:
+            from tooling.linux.build_gpu_addon import build_gpu_and_audio
 
-        build_gpu_and_audio(
-            unixnu_core=core,
-            device_dir=dev,
-            workdir=work,
-            macos_sdk=args.macos_sdk,
-            base_gpuaddon=args.base_gpuaddon,
-            base_trustcache=args.base_trustcache,
-            dry_run=args.dry_run,
-        )
+            build_gpu_and_audio(
+                unixnu_core=core,
+                device_dir=dev,
+                workdir=work,
+                macos_sdk=args.macos_sdk,
+                base_gpuaddon=args.base_gpuaddon,
+                base_trustcache=args.base_trustcache,
+                dry_run=args.dry_run,
+            )
 
     if target in ("uefi", "all"):
         from tooling.firmware.apply_uefi_patches import apply_uefi_patches
@@ -409,6 +416,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bd.add_argument("--stock-boot", type=Path, default=None)
     p_bd.add_argument("--uefi-payload", type=Path, default=None)
     p_bd.add_argument("-o", "--output", type=Path, default=None)
+    p_bd.add_argument("--skip-gpu", action="store_true", help="Reuse cached work/gpu-out instead of rebuilding Mesa/Rust/Metal")
     p_bd.add_argument("--dry-run", action="store_true")
     _add_override_flags(p_bd)
 
