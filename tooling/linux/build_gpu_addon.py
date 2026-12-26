@@ -292,17 +292,23 @@ def build_gpu_and_audio(
     # Rust bridge + NativeAdrenoMetal
     prepare_translator_source(unixnu_core)
     env = dict(os.environ, RUSTC_BOOTSTRAP="1", MACOSX_DEPLOYMENT_TARGET="27.0")
-    # Cargo build scripts and -Z build-std compile/link for the Linux host
-    # (aarch64-unknown-linux-gnu); the UniXNU CLT `cc` shim on PATH points at
-    # a nonexistent /opt/unixnu-linux/llvm/bin/clang, so make host tools use
-    # the distro GCC. darwin-cc/darwin-cxx and llvm-as use absolute paths.
+    # Cargo builds two distinct targets here:
+    #  - host build scripts / -Z build-std tooling (aarch64-unknown-linux-gnu)
+    #    must use the real distro GCC: the UniXNU CLT `cc` shim on PATH points
+    #    to a nonexistent /opt/unixnu-linux/llvm/bin/clang.
+    #  - target C/asm (sha2-asm's sha256_aarch64_apple.S on arm64e-apple-darwin)
+    #    must use our darwin-cc wrapper and LLVM binutils.
+    # cc-rs prefers target-qualified variables over plain CC, so scope each
+    # compiler by triple instead of overriding global CC.
     env["PATH"] = "/usr/bin:/bin:" + env.get("PATH", "")
-    env["CC"] = "/usr/bin/gcc"
-    env["CXX"] = "/usr/bin/g++"
-    env["LD"] = "/usr/bin/ld"
-    env["AR"] = "/usr/bin/ar"
-    env["RANLIB"] = "/usr/bin/ranlib"
+    env["CC_aarch64_unknown_linux_gnu"] = "/usr/bin/gcc"
+    env["CXX_aarch64_unknown_linux_gnu"] = "/usr/bin/g++"
     env["CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER"] = "/usr/bin/gcc"
+    env["CC_arm64e_apple_darwin"] = str(darwin_cc)
+    env["AR_arm64e_apple_darwin"] = str(llvm_bin / "llvm-ar")
+    if (llvm_bin / "llvm-ranlib").is_file():
+        env["RANLIB_arm64e_apple_darwin"] = str(llvm_bin / "llvm-ranlib")
+    env["CARGO_TARGET_ARM64E_APPLE_DARWIN_LINKER"] = str(darwin_cc)
     subprocess.run([sys.executable, str(unixnu_core / "scripts/build-adreno-metal-bridge.py"), "--target", "macos27"], cwd=unixnu_core, env=env, check=True)
     bridge_a = unixnu_core / "build/adreno-metal-bridge/macos27/libadreno_metal_bridge.a"
     pac_a = out_dir / "libadreno_metal_bridge_pac.a"
