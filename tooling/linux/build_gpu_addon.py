@@ -292,6 +292,17 @@ def build_gpu_and_audio(
     # Rust bridge + NativeAdrenoMetal
     prepare_translator_source(unixnu_core)
     env = dict(os.environ, RUSTC_BOOTSTRAP="1", MACOSX_DEPLOYMENT_TARGET="27.0")
+    # Cargo build scripts and -Z build-std compile/link for the Linux host
+    # (aarch64-unknown-linux-gnu); the UniXNU CLT `cc` shim on PATH points at
+    # a nonexistent /opt/unixnu-linux/llvm/bin/clang, so make host tools use
+    # the distro GCC. darwin-cc/darwin-cxx and llvm-as use absolute paths.
+    env["PATH"] = "/usr/bin:/bin:" + env.get("PATH", "")
+    env["CC"] = "/usr/bin/gcc"
+    env["CXX"] = "/usr/bin/g++"
+    env["LD"] = "/usr/bin/ld"
+    env["AR"] = "/usr/bin/ar"
+    env["RANLIB"] = "/usr/bin/ranlib"
+    env["CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER"] = "/usr/bin/gcc"
     subprocess.run([sys.executable, str(unixnu_core / "scripts/build-adreno-metal-bridge.py"), "--target", "macos27"], cwd=unixnu_core, env=env, check=True)
     bridge_a = unixnu_core / "build/adreno-metal-bridge/macos27/libadreno_metal_bridge.a"
     pac_a = out_dir / "libadreno_metal_bridge_pac.a"
