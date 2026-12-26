@@ -86,7 +86,7 @@ jobs:
             build-essential git python3 python3-pip python3-mako curl wget jq cmake pkg-config libssl-dev \
             mtools device-tree-compiler zstd ninja-build meson p7zip-full \
             glslang-tools glslang-dev spirv-tools glslc \
-            gcc-aarch64-linux-gnu clang lld llvm liblzma-dev libxml2-dev \
+            gcc-aarch64-linux-gnu clang lld llvm qemu-user-static liblzma-dev libxml2-dev \
             libncurses-dev libsqlite3-dev uuid-dev bc flex bison
           # Ubuntu 24.04 apt ships Meson 1.3.2; pinned Mesa requires >= 1.4.0.
           # /usr/local/bin precedes /usr/bin, so this shadows the apt meson.
@@ -222,6 +222,57 @@ jobs:
           path: ${{ runner.workspace }}/work/gpu-out
           key: unixnu-gpu-out-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pins.toml', 'tooling/linux/build_gpu_addon.py', 'tooling/linux/abort_reporter.mm', 'tooling/linux/setup_toolchain.sh') }}-${{ github.run_id }}
           restore-keys: unixnu-gpu-out-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pins.toml', 'tooling/linux/build_gpu_addon.py', 'tooling/linux/abort_reporter.mm', 'tooling/linux/setup_toolchain.sh') }}-
+
+      - name: Restore sheng UEFI binary inputs
+        id: cache-uefi-binaries
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ runner.workspace }}/work/src/UniXNU-sheng/.cache/firmware/sheng/porting-inputs
+            ${{ runner.workspace }}/work/src/UniXNU-sheng/.cache/firmware/sheng/porting-inputs.json
+            ${{ runner.workspace }}/work/src/UniXNU-sheng/.cache/firmware/sheng/uefiplat.cfg
+            ${{ runner.workspace }}/work/src/uefi-sheng/Binaries/sheng
+            ${{ runner.workspace }}/work/src/uefi-sheng/Platforms/Xiaomi/shengPkg/Include/BootResetCore.h
+          key: sheng-uefi-binaries-${{ hashFiles('pins.toml', 'tooling/linux/patch_unixnu_linux.py') }}-${{ github.run_id }}
+          restore-keys: sheng-uefi-binaries-${{ hashFiles('pins.toml', 'tooling/linux/patch_unixnu_linux.py') }}-
+
+      - name: Import genuine sheng UEFI binary modules
+        id: import-uefi-binaries
+        run: |
+          # Plain /usr/bin clang/dtc/fdtget; avoid the UniXNU CLT clang shim here.
+          export PATH="/usr/bin:/bin:$PATH"
+          DEV="$WORKDIR/src/UniXNU-sheng"
+          UEFI="$WORKDIR/src/uefi-sheng"
+          if [ -s "$UEFI/Binaries/sheng/manifest.json" ] && [ -s "$UEFI/Platforms/Xiaomi/shengPkg/Include/BootResetCore.h" ]; then
+            echo "Binaries/sheng restored from cache"
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            echo "built=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Apply the Linux UEFIExtract portability patch before importing.
+          python3 -c "import os, sys; from pathlib import Path; sys.path.insert(0, '.'); from tooling.linux.patch_unixnu_linux import patch_import_sheng_uefi_for_linux; patch_import_sheng_uefi_for_linux(Path(os.environ['UNIXNU_DEVICE']))"
+          (cd "$DEV" && python3 scripts/download-sheng-firmware.py)
+          (cd "$DEV" && python3 scripts/extract-sheng-firmware.py --delete-archive)
+          (cd "$DEV" && python3 scripts/import-sheng-uefi.py)
+          (cd "$DEV" && python3 scripts/fetch-sheng-dts.py)
+          test -s "$UEFI/Binaries/sheng/manifest.json"
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+          echo "built=true" >> "$GITHUB_OUTPUT"
+        env:
+          UNIXNU_UEFI: ${{ github.workspace }}/../work/src/uefi-sheng
+          UNIXNU_DEVICE: ${{ github.workspace }}/../work/src/UniXNU-sheng
+
+      - name: Save sheng UEFI binary inputs
+        if: always() && steps.import-uefi-binaries.outputs.ready == 'true' && steps.import-uefi-binaries.outputs.built == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ runner.workspace }}/work/src/UniXNU-sheng/.cache/firmware/sheng/porting-inputs
+            ${{ runner.workspace }}/work/src/UniXNU-sheng/.cache/firmware/sheng/porting-inputs.json
+            ${{ runner.workspace }}/work/src/UniXNU-sheng/.cache/firmware/sheng/uefiplat.cfg
+            ${{ runner.workspace }}/work/src/uefi-sheng/Binaries/sheng
+            ${{ runner.workspace }}/work/src/uefi-sheng/Platforms/Xiaomi/shengPkg/Include/BootResetCore.h
+          key: sheng-uefi-binaries-${{ hashFiles('pins.toml', 'tooling/linux/patch_unixnu_linux.py') }}-${{ github.run_id }}
 
       - name: Host doctor
         run: ./sheng-build doctor --macos-sdk inputs/MacOSX.sdk --scratch-data ./scratch-data.img

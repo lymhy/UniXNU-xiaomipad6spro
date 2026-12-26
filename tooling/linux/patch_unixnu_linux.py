@@ -163,7 +163,44 @@ def _apply_git_patch_idempotent(repo_dir: Path, patch_file: Path) -> None:
     raise RepoError(f"Patch {patch_file.name} failed cleanly check against {repo_dir}: {chk.stderr.strip()}")
 
 
+LINUX_UEFIEXTRACT_URL = "https://github.com/LongSoft/UEFITool/releases/download/A76/UEFIExtract_NE_A76_x64_linux.zip"
+LINUX_UEFIEXTRACT_SHA256 = "1bee0a3556d47288a0cfbfb8f08ca791a35826686cf8fb998b5f2cefdc860619"
+
+
+def patch_import_sheng_uefi_for_linux(device_dir: Path) -> None:
+    """Use the pinned Linux x64 UEFIExtract (via qemu on ARM runners) to import vendor UEFI modules."""
+    imp = device_dir / "scripts/import-sheng-uefi.py"
+    if not imp.is_file() or LINUX_UEFIEXTRACT_SHA256 in imp.read_text(encoding="utf-8"):
+        return
+    s = imp.read_text(encoding="utf-8")
+    old_dl = (
+        "        URL = 'https://github.com/LongSoft/UEFITool/releases/download/A76/UEFIExtract_NE_A76_universal_mac.zip'\n"
+        "        PINNED = 'f3c5ca9402df3c14b28242dcd04b527791a12c1c0bf3c1cbbb3d1a0445168ec5'"
+    )
+    new_dl = f"        URL = '{LINUX_UEFIEXTRACT_URL}'\n        PINNED = '{LINUX_UEFIEXTRACT_SHA256}'"
+    if old_dl not in s:
+        raise RepoError(f"Unexpected import-sheng-uefi.py download block at {imp}")
+    s = s.replace(old_dl, new_dl, 1)
+    if "archive.open('UEFIExtract')" in s:
+        s = s.replace("archive.open('UEFIExtract')", "archive.open('uefiextract')", 1)
+    old_run = "    subprocess.run([str(tool), str(image), 'all'], check=True)"
+    new_run = (
+        "    _cmd = [str(tool), str(image), 'all']\n"
+        "    import platform as _platform, shutil as _shutil\n"
+        "    if _platform.machine() not in ('x86_64', 'AMD64'):\n"
+        "        _qemu = _shutil.which('qemu-x86_64-static')\n"
+        "        if _qemu:\n"
+        "            _cmd = [_qemu] + _cmd\n"
+        "    subprocess.run(_cmd, check=True)"
+    )
+    if old_run in s:
+        s = s.replace(old_run, new_run, 1)
+    write_text_lf(imp, s)
+
+
 def patch_sheng_board(device_dir: Path, resolved: dict, core_dir: Path | None = None) -> None:
+    # 0. Linux portability for the vendor UEFI binary importer
+    patch_import_sheng_uefi_for_linux(device_dir)
     # 1. Apply default board patches cleanly
     for patch_file in sorted((REPO_ROOT / "patches/board").glob("*.patch")):
         _apply_git_patch_idempotent(device_dir, patch_file)
