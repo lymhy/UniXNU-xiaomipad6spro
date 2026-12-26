@@ -81,6 +81,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential git python3 curl wget jq cmake pkg-config libssl-dev \
             mtools device-tree-compiler zstd ninja-build meson p7zip-full \
+            glslang-tools glslang-dev spirv-tools \
             gcc-aarch64-linux-gnu clang lld liblzma-dev libxml2-dev \
             libncurses-dev libsqlite3-dev uuid-dev bc flex bison
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
@@ -150,10 +151,24 @@ jobs:
       - name: Fetch pinned upstream sources
         run: ./sheng-build fetch --workdir "$WORKDIR"
 
+      - name: Cache zero-Xcode cross toolchain
+        id: cache-toolchain
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/../work/toolchain
+          key: unixnu-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pins.toml', 'tooling/linux/setup_toolchain.sh') }}
+
       - name: Build zero-Xcode cross toolchain
+        if: steps.cache-toolchain.outputs.cache-hit != 'true'
         run: |
-          export USER_LLVM_BIN="$(dirname "$(command -v clang)")"
+          export USER_LLVM_BIN="$(dirname "$(readlink -f "$(command -v clang)")")"
+          test -x "$USER_LLVM_BIN/llvm-strip" || export USER_LLVM_BIN="$(dirname "$(readlink -f "$(command -v llvm-strip)")")"
+          echo "USER_LLVM_BIN=$USER_LLVM_BIN"
           ./sheng-build setup-toolchain
+          "$UNIXNU_TOOLCHAIN/CommandLineTools/usr/bin/ld" -v 2>&1 | grep -q "ld64-956.6"
+
+      - name: Verify cached toolchain
+        run: |
           "$UNIXNU_TOOLCHAIN/CommandLineTools/usr/bin/ld" -v 2>&1 | grep -q "ld64-956.6"
 
       - name: Host doctor
@@ -161,6 +176,9 @@ jobs:
 
       - name: Build boot-triboot.img
         run: |
+          export USER_LLVM_BIN="$(dirname "$(readlink -f "$(command -v clang)")")"
+          test -x "$USER_LLVM_BIN/llvm-strip" || export USER_LLVM_BIN="$(dirname "$(readlink -f "$(command -v llvm-strip)")")"
+          echo "USER_LLVM_BIN=$USER_LLVM_BIN"
           ./sheng-build build all \
             --workdir "$WORKDIR" \
             --macos-sdk "$PWD/inputs/MacOSX.sdk" \
