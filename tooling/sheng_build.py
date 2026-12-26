@@ -158,7 +158,12 @@ def _render_device_toml_from_resolved(res: dict) -> str:
 def cmd_doctor(args: argparse.Namespace) -> int:
     from tooling.linux.check_host import check_host
 
-    ok, rows = check_host(toolchain_dir=args.toolchain, macos_sdk=args.macos_sdk, scratch_data=args.scratch_data)
+    scratch = args.scratch_data
+    if scratch is not None and not scratch.is_file():
+        alt = REPO_ROOT / "scratch-data.img"
+        if alt.is_file():
+            scratch = alt
+    ok, rows = check_host(toolchain_dir=args.toolchain, macos_sdk=args.macos_sdk, scratch_data=scratch)
     for r in rows:
         print(f"[{r['status']:7s}] {r['item']:22s} {r['detail']}")
     return 0 if ok else 1

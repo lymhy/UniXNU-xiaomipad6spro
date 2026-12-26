@@ -40,6 +40,12 @@ if [ ! -x "$WORKDIR/bin/TianoCompress" ] && ! command -v TianoCompress >/dev/nul
   cp -L "$WORKDIR/tools/edk2-tiano/BaseTools/Source/C/bin/TianoCompress" "$WORKDIR/bin/TianoCompress"
 fi
 
+# Ubuntu's lld package does not install the ld64.lld multi-call name.
+if ! command -v ld64.lld >/dev/null 2>&1; then
+  LLD_BIN="$(command -v ld.lld || command -v lld)"
+  sudo ln -sf "$(readlink -f "$LLD_BIN")" /usr/local/bin/ld64.lld
+fi
+
 echo "==> [4/4] Generating userspace lld-24 darwin-cc/darwin-cxx wrappers..."
 LLD24_BIN="$(command -v ld64.lld-24 || command -v ld64.lld || true)"
 if [ -z "$LLD24_BIN" ]; then
