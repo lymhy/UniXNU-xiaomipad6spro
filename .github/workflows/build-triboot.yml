@@ -91,6 +91,10 @@ jobs:
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           export PATH="$HOME/.cargo/bin:$PATH"
+          # core's build-adreno-metal-bridge.py invokes `cargo +1.98.0` with
+          # `-Z build-std=std,panic_unwind` for arm64e-apple-darwin (no prebuilt std).
+          rustup toolchain install 1.98.0 --profile minimal --component rust-src
+          rustup target add aarch64-apple-darwin --toolchain 1.98.0
           rustup target add aarch64-apple-darwin
           # lld is a multi-call binary; Ubuntu's package does not ship the ld64.lld name.
           if ! command -v ld64.lld >/dev/null 2>&1; then
@@ -98,6 +102,10 @@ jobs:
             sudo ln -sf "$(readlink -f "$LLD_BIN")" /usr/local/bin/ld64.lld
           fi
           ld64.lld --version | head -1
+          if ! command -v llvm-as >/dev/null 2>&1; then
+            sudo ln -sf /usr/lib/llvm-18/bin/llvm-as /usr/local/bin/llvm-as
+          fi
+          llvm-as --version | head -1
 
       - name: Install blacktop/ipsw >= 3.1.500
         run: |
@@ -218,6 +226,10 @@ jobs:
           # Mesa's C++ sources cannot find <thread> from the SDK's libc++.
           export MACOS_SDK="$PWD/inputs/MacOSX.sdk"
           echo "MACOS_SDK=$MACOS_SDK"
+          # Rust's arm64e-apple-darwin std/bridge link must use the Darwin
+          # cross-linker, not the Ubuntu host cc.
+          export CARGO_TARGET_ARM64E_APPLE_DARWIN_LINKER="$WORKDIR/bin/darwin-cc"
+          echo "CARGO_TARGET_ARM64E_APPLE_DARWIN_LINKER=$CARGO_TARGET_ARM64E_APPLE_DARWIN_LINKER"
           ./sheng-build build all \
             --workdir "$WORKDIR" \
             --macos-sdk "$PWD/inputs/MacOSX.sdk" \

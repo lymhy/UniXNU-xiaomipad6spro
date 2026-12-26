@@ -192,6 +192,31 @@ def prepare_mesa_source(unixnu_core: Path, mesa_src: Path) -> None:
     print(f"== mesa: prepared {pin['commit']} with {len(pins['patches'])} recorded patches at {mesa_src}", flush=True)
 
 
+def prepare_translator_source(unixnu_core: Path) -> Path:
+    """Materialise the pinned metal2vulkan checkout core's bridge builder expects.
+
+    On macOS `build-boot-runtime.py::build_plugin()` calls
+    `checkout(ROOT/'.cache/gpu-reference/metal2vulkan', translator)` before
+    running `build-adreno-metal-bridge.py`; the zero-Xcode Linux flow never
+    calls `build_plugin()`, so replicate the same pinned checkout here.
+    """
+    inputs = json.loads((unixnu_core / "scripts/data/gpu-metal-vulkan-inputs.json").read_text())
+    pin = inputs["translator"]
+    src = unixnu_core / ".cache/gpu-reference/metal2vulkan"
+    if src.is_dir():
+        head = subprocess.run(["git", "-C", str(src), "rev-parse", "HEAD"],
+                              capture_output=True, text=True)
+        if head.returncode == 0 and head.stdout.strip() == pin["commit"]:
+            return src
+        raise RepoError(f"{src}: translator revision differs from pin {pin['commit']}")
+    src.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q", str(src)], check=True)
+    subprocess.run(["git", "-C", str(src), "fetch", "--depth=1", pin["repository"], pin["commit"]], check=True)
+    subprocess.run(["git", "-C", str(src), "checkout", "--detach", "FETCH_HEAD"], check=True)
+    print(f"== translator: prepared {pin['commit']} at {src}", flush=True)
+    return src
+
+
 def build_gpu_and_audio(
     *,
     unixnu_core: Path,
@@ -265,6 +290,7 @@ def build_gpu_and_audio(
     turnip_dylib.write_bytes(signed_turnip)
 
     # Rust bridge + NativeAdrenoMetal
+    prepare_translator_source(unixnu_core)
     env = dict(os.environ, RUSTC_BOOTSTRAP="1", MACOSX_DEPLOYMENT_TARGET="27.0")
     subprocess.run([sys.executable, str(unixnu_core / "scripts/build-adreno-metal-bridge.py"), "--target", "macos27"], cwd=unixnu_core, env=env, check=True)
     bridge_a = unixnu_core / "build/adreno-metal-bridge/macos27/libadreno_metal_bridge.a"
