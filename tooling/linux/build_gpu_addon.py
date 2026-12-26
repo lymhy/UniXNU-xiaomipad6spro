@@ -376,6 +376,13 @@ static inline void *ptrauth_sign_unauthenticated(void *p, ptrauth_key k,
         "-c", str(unixnu_core / "kits/AdrenoPM4/AdrenoPM4.c"), "-o", str(pm4_o),
     ], check=True)
 
+    # NativeAdrenoMetalPlugin.mm includes the generated smoke-shader word arrays
+    # from build/turnip-smoke/NativeTurnipShaders.h. On macOS core's build driver
+    # generates it; on Linux we must call the generator before linking.
+    subprocess.run([
+        sys.executable, str(unixnu_core / "scripts/gen-turnip-smoke-shaders.py"),
+    ], check=True)
+
     # abort_reporter.mm is not part of the pinned UniXNU/AdrenoMetal submodule;
     # carry the BSD-2-Clause-Patent reporter from the pinned sheng Linux build
     # reference so the bundle gets console diagnostics for desktop crashes.
