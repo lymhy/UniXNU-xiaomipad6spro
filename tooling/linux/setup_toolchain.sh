@@ -86,4 +86,10 @@ EOF
   chmod +x "$WORKDIR/bin/ld64.lld" "$WORKDIR/bin/darwin-cc" "$WORKDIR/bin/darwin-cxx"
 fi
 
+# The CLT clang shim defaults to /opt/unixnu-linux/llvm/bin/clang; our prefix
+# is $UNIXNU_TOOLCHAIN, so publish the real clang for all subsequent steps.
+if [ -n "${GITHUB_ENV:-}" ] && [ -x "$UNIXNU_TOOLCHAIN/llvm/bin/clang" ]; then
+  echo "CROSS_CLANG=$UNIXNU_TOOLCHAIN/llvm/bin/clang" >> "$GITHUB_ENV"
+fi
+
 echo "PASS: Toolchain setup completed ($UNIXNU_TOOLCHAIN)."

@@ -36,7 +36,7 @@ OLD_VERIFIED_ROOT = """subprocess.run(['xcrun', 'clang', '-std=c11', '-Wall', '-
 
 NEW_VERIFIED_ROOT = """import platform as _pf
 if _pf.system() == 'Linux':
-    _cc = '/usr/bin/cc' if Path('/usr/bin/cc').is_file() else 'cc'
+    _cc = '/usr/bin/gcc' if Path('/usr/bin/gcc').is_file() else ('/usr/bin/cc' if Path('/usr/bin/cc').is_file() else 'cc')
     subprocess.run([_cc, '-std=c11', '-Wall', '-Wextra', '-Werror', '-shared', '-fPIC',
                     '-I', ROOT / 'include', '-I', args.openssl_prefix / 'include', ROOT / 'src/verified_root.c',
                     ROOT / 'tests/openssl_provider.c', '-lcrypto', '-o', library], check=True)
