@@ -15,7 +15,9 @@ cctools_port_tag = "1030.6.3-ld64-956.6"
 [source."UniXNU"]
 git = "https://github.com/UniXNU/UniXNU.git"
 # Verified reproducible build baseline; upstream main latest also recorded for tracking.
-commit = "d830d23b0d19c9322d906c21afeca1d6c54aeffe"
+# Aligned with the UniXNU main used by the official 2026-12-25 cloud package build
+# (d830d23 became unreachable after an upstream history rewrite).
+commit = "ccd2dc1b4e25d518e007812f39ce375164c8cebe"
 latest_tested_ref = "f383c9fad229bee0e9b2161fd05c6eaf78bc858e"
 role = "Core CLI, payload/bootimg/devicetree builders, macOS 27.3 (26C5035r) profile"
 

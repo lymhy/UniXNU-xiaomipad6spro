@@ -252,7 +252,8 @@ def cmd_fetch(args: argparse.Namespace) -> int:
             capture_output=True,
         )
         if probe.returncode != 0:
-            subprocess.run(["git", "-C", str(dst), "fetch", "origin", commit], check=True)
+            subprocess.run(["git", "-c", "fetch.recurseSubmodules=no", "-C", str(dst),
+                           "fetch", "--no-recurse-submodules", "origin", commit], check=True)
         subprocess.run(["git", "-C", str(dst), "checkout", commit], check=True)
         subprocess.run(["git", "-C", str(dst), "submodule", "update", "--init", "--recursive"], check=True)
     return 0
