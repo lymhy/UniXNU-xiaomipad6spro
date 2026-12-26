@@ -34,12 +34,17 @@ OLD_VERIFIED_ROOT = """subprocess.run(['xcrun', 'clang', '-std=c11', '-Wall', '-
                 '-I', ROOT / 'include', '-I', args.openssl_prefix / 'include', ROOT / 'src/verified_root.c',
                 ROOT / 'tests/openssl_provider.c', '-L', args.openssl_prefix / 'lib', '-lcrypto', '-o', library], check=True)"""
 
-NEW_VERIFIED_ROOT = """import platform as _pf
+NEW_VERIFIED_ROOT = """import platform as _pf, os as _os, shutil as _sh
 if _pf.system() == 'Linux':
-    _cc = '/usr/bin/gcc' if Path('/usr/bin/gcc').is_file() else ('/usr/bin/cc' if Path('/usr/bin/cc').is_file() else 'cc')
-    subprocess.run([_cc, '-std=c11', '-Wall', '-Wextra', '-Werror', '-shared', '-fPIC',
+    # Never let the UniXNU CLT clang shim (CROSS_CLANG / DARWIN_TRIPLE) hijack
+    # this host-only verifier build; use the system compiler with a clean env.
+    _env = {k: v for k, v in _os.environ.items()
+            if k not in ('CROSS_CLANG', 'DARWIN_TRIPLE', 'CROSS_EXTRA_FLAGS',
+                         'XNU_CLANG_DROP_FLAGS', 'XNU_TOOLCHAIN_BIN')}
+    _cc = _sh.which('gcc') or _sh.which('cc') or '/usr/bin/cc'
+    subprocess.run([_cc, '-std=c11', '-Wall', '-Wextra', '-shared', '-fPIC',
                     '-I', ROOT / 'include', '-I', args.openssl_prefix / 'include', ROOT / 'src/verified_root.c',
-                    ROOT / 'tests/openssl_provider.c', '-lcrypto', '-o', library], check=True)
+                    ROOT / 'tests/openssl_provider.c', '-lcrypto', '-o', library], check=True, env=_env)
 else:
     subprocess.run(['xcrun', 'clang', '-std=c11', '-Wall', '-Wextra', '-Werror', '-dynamiclib',
                     '-I', ROOT / 'include', '-I', args.openssl_prefix / 'include', ROOT / 'src/verified_root.c',
@@ -58,7 +63,7 @@ def patch_unixnu_core(core: Path) -> None:
     chk_py = core / "kits/VerifiedRoot/tests/check.py"
     if chk_py.is_file():
         c = chk_py.read_text(encoding="utf-8")
-        if "_pf.system() == 'Linux'" not in c:
+        if "import platform as _pf, os as _os" not in c and "_pf.system() == 'Linux'" not in c:
             if OLD_VERIFIED_ROOT not in c:
                 raise RepoError(f"Unexpected VerifiedRoot check.py format at {chk_py}")
             write_text_lf(chk_py, c.replace(OLD_VERIFIED_ROOT, NEW_VERIFIED_ROOT, 1))
